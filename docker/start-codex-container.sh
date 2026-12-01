@@ -255,7 +255,4 @@ PY
   ) || echo "T3 Code startup failed; existing Codex services remain available" >&2
 fi
 
-tmux has-session -t codex 2>/dev/null ||
-  tmux new-session -d -s codex 'cd /workspace && exec bash'
-
 exec tail -f /dev/null
