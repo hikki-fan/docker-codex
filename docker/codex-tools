@@ -51,11 +51,6 @@ NPM_TOOLS = {
         "entry": "node_modules/@openai/codex/bin/codex.js",
         "version_file": "node_modules/@openai/codex/package.json",
     },
-    "relay": {
-        "package": "codex-relay",
-        "entry": "node_modules/codex-relay/dist/cli.js",
-        "version_file": "node_modules/codex-relay/package.json",
-    },
 }
 
 
@@ -426,7 +421,6 @@ def _current_entry(root: Path, tool: str) -> tuple[str, Path] | None:
         cli_relative = {
             "magpie": "magpie",
             "codex": NPM_TOOLS["codex"]["entry"],
-            "relay": NPM_TOOLS["relay"]["entry"],
             "agy": "bin/agy",
         }[tool]
         if not (version_dir / str(cli_relative)).is_file():
@@ -443,10 +437,9 @@ def status(root: Path) -> list[str]:
     paths = {
         "magpie": "current/magpie",
         "codex": "current/node_modules/@openai/codex/bin/codex.js",
-        "relay": "current/node_modules/codex-relay/dist/cli.js",
         "agy": "current/bin/agy",
     }
-    for tool in ("magpie", "codex", "relay", "agy"):
+    for tool in ("magpie", "codex", "agy"):
         installed = _current_entry(root, tool)
         if installed is None:
             continue
@@ -461,7 +454,7 @@ def _parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("status", help="show installed versions and managed CLI paths")
     update = subparsers.add_parser("update", help="install one tool version without restarting services")
-    update.add_argument("tool", choices=("magpie", "codex", "relay", "agy"))
+    update.add_argument("tool", choices=("magpie", "codex", "agy"))
     update.add_argument("--version", help="requested upstream version (where supported)")
     return parser
 

@@ -6,7 +6,7 @@ const path = require('node:path');
 const http = require('node:http');
 const {spawn} = require('node:child_process');
 const {createRequire} = require('node:module');
-const {WebSocketServer} = createRequire('/usr/local/lib/node_modules/codex-relay/package.json')('ws');
+const {WebSocketServer} = createRequire('/usr/local/lib/node_modules/ws/package.json')('.');
 const probe = path.resolve(__dirname, '../docker/codex-terminal-idle.cjs');
 
 async function check(state, statuses, expected, expectedReads) {

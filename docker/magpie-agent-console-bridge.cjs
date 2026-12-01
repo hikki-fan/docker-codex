@@ -7,7 +7,7 @@ const http = require('node:http');
 const net = require('node:net');
 const fs = require('node:fs');
 const { createRequire } = require('node:module');
-const { WebSocket, WebSocketServer } = createRequire('/usr/local/lib/node_modules/codex-relay/package.json')('ws');
+const { WebSocket, WebSocketServer } = createRequire('/usr/local/lib/node_modules/ws/package.json')('.');
 
 const SAFE_HEADERS = {
   'cache-control': 'no-store',

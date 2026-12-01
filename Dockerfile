@@ -1,7 +1,6 @@
 FROM node:24-bookworm
 
 ARG CODEX_VERSION
-ARG CODEX_RELAY_VERSION=latest
 ARG DSH_VERSION=0.2.2-rc.1
 ARG AGY_VERSION=latest
 ARG VICOA_VERSION=1.9.10
@@ -12,7 +11,6 @@ ARG NO_PROXY
 ENV TZ=Asia/Shanghai
 ENV HOME=/home/codex
 ENV CODEX_VERSION=${CODEX_VERSION}
-ENV CODEX_RELAY_VERSION=${CODEX_RELAY_VERSION}
 ENV CODEX_BIN=/usr/local/bin/codex-real
 ENV PATH="/opt/codex/bin:/usr/local/bin:/home/codex/.local/bin:${PATH}"
 
@@ -50,22 +48,20 @@ RUN npm_config_proxy="${HTTP_PROXY}" \
     npm_config_noproxy="${NO_PROXY}" \
     npm_config_fetch_timeout=60000 \
     npm_config_fetch_retries=2 \
-    npm install -g @openai/codex@${CODEX_VERSION} codex-relay@${CODEX_RELAY_VERSION} @deepseek-ai/dsh@${DSH_VERSION} && \
+    npm install -g @openai/codex@${CODEX_VERSION} ws @deepseek-ai/dsh@${DSH_VERSION} && \
     dsh --version
 
 COPY docker/install-web-tools /tmp/install-web-tools
 RUN bash /tmp/install-web-tools && rm /tmp/install-web-tools
 
-# Keep the shared-session entry point outside npm's global bin directory so
-# an in-container npm upgrade cannot overwrite it. Retain codex-real for the
-# supervisor's non-interactive commands.
+# Keep the wrapper entry point outside npm's global bin directory so
+# an in-container npm upgrade cannot overwrite it. Retain codex-real for
+# non-interactive commands.
 COPY docker/codex-real-wrapper /usr/local/bin/codex-real
 COPY docker/codex-wrapper /opt/codex/bin/codex
 COPY docker/codex-terminal-guard.py /opt/codex/bin/codex-terminal-guard.py
 COPY docker/codex-terminal-idle.cjs /opt/codex/bin/codex-terminal-idle.cjs
 COPY docker/codex-terminal-proxy.cjs /opt/codex/bin/codex-terminal-proxy.cjs
-COPY docker/codex-relay-wrapper /opt/codex/bin/codex-relay
-COPY docker/codex-relay-history-fix.py docker/codex-relay-history-helper.js /opt/codex/bin/
 COPY docker/agy-wrapper /opt/codex/bin/agy
 COPY docker/magpie-wrapper /opt/codex/bin/magpie
 COPY docker/codex-tools /usr/local/bin/codex-tools
@@ -76,7 +72,7 @@ COPY docker/t3-agy-bridge /opt/codex/bin/t3-agy-bridge
 COPY docker/codex-dsh-web /usr/local/bin/codex-dsh-web
 COPY docker/codex-path.sh /etc/profile.d/codex-path.sh
 RUN chmod +x /opt/codex/bin/* /usr/local/bin/codex-real /usr/local/bin/codex-tools /usr/local/bin/codex-magpie /usr/local/bin/codex-agent-console /usr/local/bin/magpie-agent-console-bridge.cjs /usr/local/bin/codex-dsh-web && \
-    chmod 0644 /opt/codex/bin/codex-relay-history-helper.js /opt/codex/bin/t3-magpie-quota-setup.py
+    chmod 0644 /opt/codex/bin/t3-magpie-quota-setup.py
 
 # AGY_VERSION invalidates this layer when the upstream Antigravity release changes.
 # The official installer downloads the current binary and verifies its SHA-512 digest.
@@ -107,12 +103,11 @@ WORKDIR /workspace
 LABEL org.opencontainers.image.title="codex-dev"
 LABEL org.opencontainers.image.description="OpenAI Codex CLI development container"
 LABEL org.opencontainers.image.version="${CODEX_VERSION}"
-LABEL org.opencontainers.image.codex-relay.version="${CODEX_RELAY_VERSION}"
 LABEL org.opencontainers.image.dsh.version="${DSH_VERSION}"
 LABEL org.opencontainers.image.t3code.version="0.1.11"
 LABEL org.opencontainers.image.magpie.version="0.1.4710"
 LABEL org.opencontainers.image.antigravity.version="${AGY_VERSION}"
 
-EXPOSE 8787 3080 3430 3773
+EXPOSE 3080 3430 3773
 
 CMD ["start-codex-container"]

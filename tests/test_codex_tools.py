@@ -202,18 +202,18 @@ def test_status_cli_reports_managed_versions_and_paths_only(tmp_path: Path, monk
     root = tmp_path / "managed-tools"
     tool_root, version_dir = _managed_current(
         root,
-        "relay",
-        "2.4.6",
-        "node_modules/codex-relay/dist/cli.js",
+        "codex",
+        "0.171.0",
+        "node_modules/@openai/codex/bin/codex.js",
     )
-    assert tool_root.name == "relay"
+    assert tool_root.name == "codex"
     assert version_dir.is_dir()
     monkeypatch.setenv("CODEX_TOOLS_ROOT", str(root))
 
     assert codex_tools.main(["status"]) == 0
     output = capsys.readouterr()
     assert output.err == ""
-    assert output.out.strip() == f"relay: version=2.4.6 path={root}/relay/current/node_modules/codex-relay/dist/cli.js"
+    assert output.out.strip() == f"codex: version=0.171.0 path={root}/codex/current/node_modules/@openai/codex/bin/codex.js"
     assert "token" not in output.out.lower()
 
 

@@ -24,9 +24,6 @@ copy_helper codex-wrapper /opt/codex/bin/codex
 copy_helper codex-terminal-guard.py /opt/codex/bin/codex-terminal-guard.py
 copy_helper codex-terminal-idle.cjs /opt/codex/bin/codex-terminal-idle.cjs
 copy_helper codex-terminal-proxy.cjs /opt/codex/bin/codex-terminal-proxy.cjs
-copy_helper codex-relay-wrapper /opt/codex/bin/codex-relay
-copy_helper codex-relay-history-fix.py /opt/codex/bin/codex-relay-history-fix.py
-copy_helper codex-relay-history-helper.js /opt/codex/bin/codex-relay-history-helper.js 644
 copy_helper agy-wrapper /opt/codex/bin/agy
 copy_helper magpie-wrapper /opt/codex/bin/magpie
 copy_helper codex-tools /usr/local/bin/codex-tools

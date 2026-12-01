@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const {createRequire} = require('node:module');
-const WebSocket = createRequire('/usr/local/lib/node_modules/codex-relay/package.json')('ws');
+const WebSocket = createRequire('/usr/local/lib/node_modules/ws/package.json')('.');
 const [socketPath, statePath, upstreamPath] = process.argv.slice(2);
 if (!socketPath || !statePath || !upstreamPath ||
     new Set([socketPath, statePath, upstreamPath].map(p => path.resolve(p))).size !== 3) {

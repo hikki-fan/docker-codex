@@ -14,9 +14,8 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
-const relayRoot = process.env.CODEX_RELAY_ROOT || "/usr/local/lib/node_modules/codex-relay";
 const wsModule = await import(pathToFileURL(
-  process.env.CODEX_RELAY_WS_MODULE || path.join(relayRoot, "node_modules/ws/index.js"),
+  process.env.CODEX_WS_MODULE || "/usr/local/lib/node_modules/ws/index.js",
 ).href);
 const WebSocket = wsModule.default || wsModule.WebSocket || wsModule;
 

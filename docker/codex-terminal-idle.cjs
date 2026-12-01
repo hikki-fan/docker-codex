@@ -3,8 +3,8 @@ const {createRequire} = require('node:module');
 const {join} = require('node:path');
 const {homedir} = require('node:os');
 const {readFileSync} = require('node:fs');
-const localRequire = createRequire('/usr/local/lib/node_modules/codex-relay/package.json');
-const WebSocket = localRequire('ws');
+const localRequire = createRequire('/usr/local/lib/node_modules/ws/package.json');
+const WebSocket = localRequire('.');
 const socketPath = join(process.env.CODEX_HOME || join(homedir(), '.codex'),
   'app-server-control', 'app-server-control.sock');
 const ws = new WebSocket(`ws+unix://${socketPath}:/`);

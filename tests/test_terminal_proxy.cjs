@@ -8,7 +8,7 @@ const {spawn} = require('node:child_process');
 const {once} = require('node:events');
 const {test} = require('node:test');
 const {createRequire} = require('node:module');
-const WebSocket = createRequire('/usr/local/lib/node_modules/codex-relay/package.json')('ws');
+const WebSocket = createRequire('/usr/local/lib/node_modules/ws/package.json')('.');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function eventually(predicate) {

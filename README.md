@@ -2,7 +2,7 @@
 
 Build a personal Docker image for the OpenAI Codex CLI and Codex Relay, then publish it to Docker Hub.
 
-The image installs `@openai/codex`, `codex-relay`, DeepSeek Harness (`dsh`, pinned to `0.2.2-rc.1`), Google Antigravity CLI (`agy`), GitHub CLI (`gh`), Vicoa CLI (`vicoa`, pinned to 1.9.10), and common terminal tools. GitHub Actions checks upstream versions on manual runs and relevant pushes to `main`, then rebuilds when an upstream version or image source changes. Run `vicoa` in an interactive terminal to complete its own setup; installing it does not configure account access.
+The image installs `@openai/codex`, DeepSeek Harness (`dsh`, pinned to `0.2.2-rc.1`), Google Antigravity CLI (`agy`), GitHub CLI (`gh`), Vicoa CLI (`vicoa`, pinned to 1.9.10), and common terminal tools. GitHub Actions checks upstream versions on manual runs and relevant pushes to `main`, then rebuilds when an upstream version or image source changes. Run `vicoa` in an interactive terminal to complete its own setup; installing it does not configure account access.
 
 It also includes common terminal tools and `bubblewrap` for sandbox support. The compose file grants the container the extra sandbox permissions bubblewrap needs inside Docker.
 
@@ -116,10 +116,8 @@ Each run checks:
 
 ```text
 npm view @openai/codex version
-npm view codex-relay version
 curl -fsSL https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json | jq -r '.version'
 docker run your-dockerhub-username/codex-dev:latest codex --version
-docker run your-dockerhub-username/codex-dev:latest node -p "require('/usr/local/lib/node_modules/codex-relay/package.json').version"
 docker run your-dockerhub-username/codex-dev:latest agy --version
 ```
 
@@ -128,34 +126,21 @@ It builds and pushes only when one of these is true:
 ```text
 1. No current Docker Hub image exists
 2. The npm Codex version is newer than the image version
-3. The npm Codex Relay version is newer than the image version
-4. The Antigravity CLI version is newer than the image version
-5. Dockerfile, a file under `docker/`, or the workflow file changed
-6. A manual run enables force rebuild
+3. The Antigravity CLI version is newer than the image version
+4. Dockerfile, a file under `docker/`, or the workflow file changed
+5. A manual run enables force rebuild
 ```
 
 ## Image Tags
 
-The workflow publishes two tags:
+The workflow publishes these tags:
 
 ```text
 your-dockerhub-username/codex-dev:latest
 your-dockerhub-username/codex-dev:codex-0.142.3
-your-dockerhub-username/codex-dev:codex-0.142.3-relay-1.2.4
 ```
 
 Use `latest` on your NAS for normal updates. Use a version tag if you need to roll back.
-
-## Exposed Port
-
-The image declares port `8787`, and the compose file maps it to the host:
-
-```yaml
-ports:
-  - "8787:8787"
-```
-
-This only opens the port mapping. A service still needs to listen on `8787` inside the container, such as a web terminal or code server.
 
 ## Bubblewrap
 
@@ -185,11 +170,9 @@ Creating new namespace failed: Operation not permitted
 
 ```bash
 CODEX_VERSION=$(npm view @openai/codex version)
-CODEX_RELAY_VERSION=$(npm view codex-relay version)
 AGY_VERSION=$(curl -fsSL https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json | jq -r .version)
 docker build \
   --build-arg CODEX_VERSION="${CODEX_VERSION}" \
-  --build-arg CODEX_RELAY_VERSION="${CODEX_RELAY_VERSION}" \
   --build-arg AGY_VERSION="${AGY_VERSION}" \
   -t codex-dev:local .
 ```
@@ -222,26 +205,7 @@ codex login
 codex
 ```
 
-The container starts the preinstalled Codex Relay in shared app-server mode:
-
-```bash
-codex-relay --bg --shared-app-server
-```
-
-The image puts the Codex wrapper at `/opt/codex/bin/codex`, ahead of npm's
-`/usr/local/bin` entry point on PATH. Thus `codex resume` automatically connects
-to the shared Unix socket even after an in-container npm upgrade. Login shells
-also restore this path through `/etc/profile.d/codex-path.sh`. Other Codex
-commands and explicitly supplied remote endpoints are passed through unchanged.
-`CODEX_BIN=/usr/local/bin/codex-real` also directs Relay to the image's installed
-CLI, so its bundled dependency cannot start an older app-server after upgrades.
-The explicit equivalent is:
-
-```bash
-codex resume --remote unix://
-```
-
-Then it starts a shell inside a detached `tmux` session named `codex`.
+The startup script starts a shell inside a detached `tmux` session named `codex`.
 
 ## Account Supervisor
 
@@ -486,10 +450,9 @@ The actual deployment may already have these disabled; preserve that state.
 ```text
 Manual GitHub Actions run / relevant source change
   -> npm view @openai/codex version
-  -> npm view codex-relay version
   -> Antigravity release manifest version
   -> docker pull Docker Hub latest image
-  -> docker run latest image and read codex / codex-relay versions
+  -> docker run latest image and read codex / agy versions
   -> build and push only when an update is needed
 ```
 

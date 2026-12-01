@@ -10,11 +10,6 @@ export PATH="/opt/codex/bin:/usr/local/bin:/home/codex/.local/bin:${PATH}"
 # Relay bundles a CLI that may lag the image's globally installed version.
 export CODEX_BIN="${CODEX_BIN:-/usr/local/bin/codex-real}"
 
-# Keep Relay and terminal TUIs on the same app-server. Terminal sessions must
-# attach with `codex resume --remote unix:// [SESSION_ID]` instead of starting
-# a second standalone app-server for the same thread.
-codex-relay --bg --shared-app-server
-
 # The supervisor is the only component allowed to switch codex-switch
 # profiles.  A pre-existing codex-switch daemon could race it during a quota
 # handoff, so stop it before starting the supervisor.
