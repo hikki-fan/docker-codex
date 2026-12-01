@@ -22,20 +22,6 @@ if [ -x /home/codex/.local/bin/codex-switch ]; then
   /home/codex/.local/bin/codex-switch daemon stop >/dev/null 2>&1 || true
 fi
 
-# AGENT_EXECUTOR_GATEWAY_STARTUP_HANDOFF
-# Restore only the unified Agent Executor Gateway client and watchdog. The
-# retired legacy bridge must not compete for port 8765 after a container
-# rebuild, otherwise the AGY/Grok executor routes disappear behind its older
-# health-only API.
-GATEWAY_CLI="/workspace/agent-executor-gateway/acp-cli"
-GATEWAY_WATCHDOG="/workspace/agent-executor-gateway/scripts/gateway_watchdog.sh"
-if [ -x "${GATEWAY_CLI}" ]; then
-  ln -sf "${GATEWAY_CLI}" /usr/local/bin/acp-cli
-fi
-if [ -x "${GATEWAY_WATCHDOG}" ]; then
-  setsid bash "${GATEWAY_WATCHDOG}" </dev/null >/dev/null 2>&1 &
-fi
-
 # The supervisor source is intentionally kept on the persistent workspace (or
 # the NAS bind mount) because the repository is private and must not be baked
 # into a public Docker image.  The image only ships its safe default config and
@@ -188,15 +174,85 @@ T3_PORT="${T3CODE_PORT:-3773}"
 T3_WORKDIR="${T3CODE_WORKDIR:-/workspace}"
 T3_LOG="${T3_HOME}/t3-serve.log"
 T3_PID="${T3_HOME}/t3-serve.pid"
-if [ "${T3CODE_ENABLED:-false}" = "true" ] && [ -x "${T3_BIN}" ]; then
+if [ "${T3CODE_ENABLED:-true}" = "true" ] && [ -x "${T3_BIN}" ]; then
   (
     umask 077
-    mkdir -p "${T3_HOME}" && touch "${T3_LOG}" && chmod 600 "${T3_LOG}" || exit 1
+    mkdir -p "${T3_HOME}" "${T3_HOME}/bin" "${T3_HOME}/userdata" && touch "${T3_LOG}" && chmod 600 "${T3_LOG}" || exit 1
+    if [ -f "${script_dir}/t3-agy-bridge" ]; then
+      install -m 755 "${script_dir}/t3-agy-bridge" "${T3_HOME}/bin/agy"
+    elif [ -f /opt/codex/bin/t3-agy-bridge ]; then
+      install -m 755 /opt/codex/bin/t3-agy-bridge "${T3_HOME}/bin/agy"
+    fi
+    AGY_OAUTH_TOKEN="/home/codex/.gemini/antigravity-cli/antigravity-oauth-token"
+    AGY_AUTH_STATE="/home/codex/.gemini/antigravity-cli/cache/acp-auth-state.json"
+    if [ -f "${AGY_OAUTH_TOKEN}" ] && [ -f "${AGY_AUTH_STATE}" ] && grep -q '"gemini-api-key"' "${AGY_AUTH_STATE}" 2>/dev/null; then
+      printf '{"methodId":"oauth-personal"}\n' > "${AGY_AUTH_STATE}"
+    fi
+    python3 - "${T3_HOME}" <<'PY'
+import json
+import os
+import sys
+
+t3_home = sys.argv[1]
+settings_path = os.path.join(t3_home, "userdata", "settings.json")
+os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+data = {}
+if os.path.isfile(settings_path):
+    try:
+        with open(settings_path, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+
+orig_serialized = json.dumps(data, sort_keys=True, ensure_ascii=False)
+instances = data.get("providerInstances")
+if not isinstance(instances, dict):
+    instances = {}
+    data["providerInstances"] = instances
+
+antigravity = instances.get("antigravity")
+if not isinstance(antigravity, dict):
+    antigravity = {}
+    instances["antigravity"] = antigravity
+
+config = antigravity.get("config")
+if not isinstance(config, dict):
+    config = {}
+    antigravity["config"] = config
+
+antigravity["driver"] = "antigravity"
+antigravity["enabled"] = True
+config["authMethod"] = "gemini-api-key"
+if not isinstance(config.get("apiKey"), str) or not config.get("apiKey"):
+    config["apiKey"] = "magpie"
+config["binaryPath"] = os.path.join(t3_home, "bin", "agy")
+
+new_serialized = json.dumps(data, sort_keys=True, ensure_ascii=False)
+if new_serialized != orig_serialized or not os.path.isfile(settings_path):
+    with open(settings_path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+PY
+    if [ "$(id -u)" = "0" ] && id codex >/dev/null 2>&1; then
+      chown -R codex:codex "${T3_HOME}/bin" "${T3_HOME}/userdata" 2>/dev/null || true
+    fi
+    if [ "${CODEX_MAGPIE_ENABLED:-false}" = "true" ]; then
+      quota_setup="${script_dir}/t3-magpie-quota-setup.py"
+      if [ ! -f "$quota_setup" ]; then quota_setup=/opt/codex/bin/t3-magpie-quota-setup.py; fi
+      if [ -f "$quota_setup" ]; then
+        python3 "$quota_setup" "${T3_HOME}" || echo "T3 Magpie quota setup failed" >&2
+      fi
+    fi
     if [ ! -f "${T3_PID}" ] || \
        ! pid_is_expected "$(cat "${T3_PID}" 2>/dev/null || true)" "t3 serve"; then
-      # Enable Node's environment proxy support for provider HTTP requests.
-      # Scope this to T3 and preserve an explicit operator override.
-      NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}" setsid "${T3_BIN}" serve --host "${T3_HOST}" --port "${T3_PORT}" --lan "${T3_WORKDIR}" \
+      # Keep the proxy enabled without adding its warning to Antigravity's browser-helper output.
+      NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--disable-warning=UNDICI-EHPA" \
+        NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}" \
+        T3CODE_TELEMETRY_ENABLED=false \
+        T3CODE_OTEL_SDK_DISABLED=true \
+        setsid "${T3_BIN}" serve --host "${T3_HOST}" --port "${T3_PORT}" --lan "${T3_WORKDIR}" \
         </dev/null >>"${T3_LOG}" 2>&1 &
       echo $! >"${T3_PID}"
       chmod 600 "${T3_PID}"

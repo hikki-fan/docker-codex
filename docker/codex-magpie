@@ -6,10 +6,177 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+
+
+AGY_PLUGIN_PATCHES = (
+    (
+        '    if (name === "run_command" && tool.inputSchema?.properties?.toolSummary && !Object.hasOwn(args, "toolSummary")) {\n'
+        '      args = { ...args, toolSummary: "Run command" }\n'
+        '    }',
+        '    if (tool.inputSchema?.properties?.toolSummary && !Object.hasOwn(args, "toolSummary")) {\n'
+        '      args = { ...args, toolSummary: name === "run_command" ? "Run command" : name }\n'
+        '    }',
+    ),
+    (
+        '    if (Array.isArray(out.required)) {\n'
+        '      const filtered = out.required.filter((key) => typeof key === "string" && Object.hasOwn(out.properties, key))\n'
+        '      if (filtered.length) out.required = filtered\n'
+        '      else delete out.required\n'
+        '    }',
+        '    if (Array.isArray(out.required)) {\n'
+        '      const filtered = [...new Set(out.required.filter((key) => typeof key === "string" && Object.hasOwn(out.properties, key)))]\n'
+        '      if (filtered.length) out.required = filtered\n'
+        '      else delete out.required\n'
+        '    }',
+    ),
+    (
+        '    if (tool.name === "run_command" && Array.isArray(inputSchema.required)) {\n'
+        '      inputSchema.required = inputSchema.required.filter((key) => key !== "toolSummary")\n'
+        '    }',
+        '    if (Array.isArray(inputSchema.required)) {\n'
+        '      const filtered = inputSchema.required.filter((key) => key !== "toolSummary")\n'
+        '      if (filtered.length) inputSchema.required = filtered\n'
+        '      else delete inputSchema.required\n'
+        '    }',
+    ),
+    (
+        '    if (Array.isArray(schema.required)) {\n'
+        '      out.required = schema.required.filter(key => typeof key === "string")\n'
+        '      out.type ??= "object"\n'
+        '    }',
+        '    if (Array.isArray(schema.required)) {\n'
+        '      const filtered = [...new Set(schema.required.filter(key => typeof key === "string" && (!out.properties || Object.hasOwn(out.properties, key))))]\n'
+        '      if (filtered.length) out.required = filtered\n'
+        '      out.type ??= "object"\n'
+        '    }',
+    ),
+)
+
+_PATCH_SEEN = {}
+
+
+def patch_agy_plugins(base):
+    """Idempotently patch agy bridge plugins so MCP required/toolSummary never duplicates."""
+    candidates = []
+    plugins_root = base / 'config/magpie/plugins/node_modules/@magpie-community'
+    if plugins_root.is_dir():
+        for pkg in ('opencode-agy-cli-auth', 'opencode-antigravity-bridge'):
+            for fname in ('index.mjs', 'tool-schema.mjs'):
+                p = plugins_root / pkg / fname
+                if p.is_file():
+                    candidates.append(p)
+    cache_root = base / 'cache/magpie/bun/install-cache'
+    if cache_root.is_dir():
+        for p in cache_root.glob('*opencode-a*/index.mjs'):
+            if p.is_file():
+                candidates.append(p)
+        for p in cache_root.glob('*opencode-a*/tool-schema.mjs'):
+            if p.is_file():
+                candidates.append(p)
+
+    patched_active = False
+    for path in candidates:
+        try:
+            st = path.stat()
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+            if _PATCH_SEEN.get(str(path)) == sig:
+                continue
+            src = path.read_text(encoding='utf-8')
+            updated = src
+            for old, new in AGY_PLUGIN_PATCHES:
+                if old in updated:
+                    updated = updated.replace(old, new)
+            # An identical in-flight prompt is not a provider outage. Magpie
+            # retries a 503 on another account, which cannot own its MCP calls.
+            pkg_json = path.parent / 'package.json'
+            is_agy_bridge_092 = (
+                path.name == 'index.mjs'
+                and (
+                    path == plugins_root / 'opencode-antigravity-bridge' / 'index.mjs'
+                    or 'opencode-antigravity-bridge' in path.parent.name
+                )
+                and pkg_json.is_file()
+                and json.loads(pkg_json.read_text(encoding='utf-8')).get('version') == '0.9.2'
+            )
+            if is_agy_bridge_092:
+                duplicate = 'throw new BusyError("agy bridge: this identical prompt is already being acquired or running")'
+                if updated.count(duplicate) == 2 and 'class ConflictError extends Error' in updated:
+                    updated = updated.replace(
+                        duplicate,
+                        'throw new ConflictError("agy bridge: identical prompt already running; wait for the original result before retrying", "duplicate_prompt_in_flight")',
+                    )
+                # Delay emitting tool_use blocks until usage settlement finishes so a fast
+                # client tool result cannot arrive before this stream records and detaches.
+                early_emit = (
+                    '          if (event.type === "tool") {\n'
+                    '            emitToolUse(event.call)\n'
+                    '            // Calls agy issued together leave in the same response.\n'
+                    '            while (turn.events[0]?.type === "tool") emitToolUse(turn.events.shift().call)\n'
+                    '            const usage = await settleUsage(proc, turn, step, responseContent)\n'
+                    '            if (finished) return'
+                )
+                deferred_emit = (
+                    '          if (event.type === "tool") {\n'
+                    '            const initialCalls = [event.call]\n'
+                    '            while (turn.events[0]?.type === "tool") initialCalls.push(turn.events.shift().call)\n'
+                    '            // A client can return results as soon as a tool block is visible.\n'
+                    '            // Keep tool blocks private across the asynchronous usage read so the\n'
+                    '            // prior response can record its history and detach without yielding.\n'
+                    '            const usage = await settleUsage(proc, turn, step, [\n'
+                    '              ...step.contentSnapshot(),\n'
+                    '              ...initialCalls.map(call => ({ type: "tool_use", id: call.id, name: call.name, input: call.arguments })),\n'
+                    '            ])\n'
+                    '            if (finished) return\n'
+                    '            for (const call of initialCalls) emitToolUse(call)'
+                )
+                if updated.count(early_emit) == 1:
+                    updated = updated.replace(early_emit, deferred_emit)
+                # Tool continuations belong to the account and live turn that issued them.
+                busy = 'if (turn.attached) throw new BusyError("agy bridge: this conversation already has an active response")'
+                pending = busy + '\n                  const rawResults ='
+                if updated.count(busy) == 2 and updated.count(pending) == 1:
+                    updated = updated.replace(pending, """if (turn.attached) {
+                    // A genuinely new result can arrive as the previous stream closes.
+                    const deadline = Date.now() + 2000
+                    while (turn.attached && proc.turn === turn && !proc.dead && !turn.finalized &&
+                           !turn.cancelRequested && !init.signal?.aborted && Date.now() < deadline &&
+                           found.every(item => !item.match.call.mcpResponded)) {
+                      await new Promise(resolve => setTimeout(resolve, 25))
+                    }
+                    if (init.signal?.aborted || proc.turn !== turn || proc.dead || turn.finalized ||
+                        turn.cancelRequested || turn.attached || proc.steering) {
+                      return jsonError(409, "agy bridge: tool continuation is no longer available on its owning turn", "tool_continuation_conflict", true)
+                    }
+                  }
+                  const rawResults =""")
+                    updated = updated.replace(busy, 'if (turn.attached) return jsonError(409, "agy bridge: another response owns this tool continuation", "tool_continuation_conflict", true)')
+                    updated = updated.replace('return jsonError(409, "agy bridge: no active MCP call matches these tool results")',
+                                              'return jsonError(409, "agy bridge: no active MCP call matches these tool results", "tool_owner_missing", true)')
+            if updated != src:
+                fd, tmp_path = tempfile.mkstemp(prefix='.patch.', suffix='.mjs', dir=str(path.parent))
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                        out.write(updated)
+                    os.chmod(tmp_path, st.st_mode & 0o777)
+                    os.replace(tmp_path, path)
+                except Exception:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                    raise
+                if str(plugins_root) in str(path):
+                    patched_active = True
+                st = path.stat()
+                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+            _PATCH_SEEN[str(path)] = sig
+        except (OSError, ValueError):
+            continue
+    return patched_active
 
 
 def root():
@@ -49,12 +216,58 @@ def prepare():
             os.chmod(settings, 0o600)
             json.dump({'noAutoUpdate': True, 'noAutoDownload': True, 'autoRestart': False,
                        'gatewayMode': 'on'}, out)
+    patch_agy_plugins(base)
     env = os.environ.copy()
     env.update(XDG_CONFIG_HOME=str(base/'config'), XDG_CACHE_HOME=str(base/'cache'),
                XDG_DATA_HOME=str(base/'data'), XDG_STATE_HOME=str(base/'state'),
                MAGPIE_WEB_KEY=key, MAGPIE_ADDR=os.environ.get('MAGPIE_ADDR', '127.0.0.1:3425'),
                DO_NOT_TRACK='1')
+    # Match agy-wrapper's executable selection. The bridge verifies the actual
+    # binary against its managed-context manifest; a shell wrapper never matches.
+    tools_root = Path(env.get('CODEX_TOOLS_ROOT', '/home/codex/.local/share/codex-tools'))
+    for executable in (tools_root / 'agy/current/bin/agy', Path('/usr/local/bin/agy')):
+        if executable.is_file() and os.access(executable, os.X_OK):
+            env.setdefault('AGY_PATH', str(executable))
+            break
+    env.setdefault('AGY_BRIDGE_IDLE_MS', '1800000')
+    env.setdefault('AGY_BRIDGE_START_TIMEOUT_MS', '90000')
+    refresh_agy_context_unlock(base, env)
     return base, env, key
+
+
+def refresh_agy_context_unlock(base, env):
+    """Re-run `agy-bridge context unlock` when an enabled manifest becomes stale after agy updates."""
+    agy_path = env.get('AGY_PATH')
+    if not agy_path:
+        return False
+    manifest_path = base / 'config/magpie-agy-bridge/context-unlock/manifest.json'
+    cli_path = base / 'config/magpie/plugins/node_modules/@magpie-community/opencode-antigravity-bridge/bin/agy-bridge.mjs'
+    if not (manifest_path.is_file() and cli_path.is_file()):
+        return False
+    node_bin = shutil.which('node')
+    if not node_bin:
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        if not manifest.get('enabled'):
+            return False
+        agy_stat = Path(agy_path).stat()
+        source = manifest.get('source') or {}
+        if (source.get('path') == str(agy_path)
+                and source.get('size') == agy_stat.st_size
+                and abs(float(source.get('mtimeMs', -1)) - agy_stat.st_mtime * 1000.0) < 1000.0):
+            return False
+        result = subprocess.run(
+            [node_bin, str(cli_path), 'context', 'unlock'],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+        )
+        return result.returncode == 0
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return False
 
 
 def process_alive(pid, start):
@@ -133,8 +346,12 @@ def run():
                 # Magpie prints its secret login URL on startup. Keep only
                 # our lifecycle events, never persist provider CLI output.
                 log_line(base, 'Magpie Web process started', key)
+                ticks = 0
                 while child.poll() is None and not stopping:
                     time.sleep(.25)
+                    ticks += 1
+                    if ticks % 8 == 0 and patch_agy_plugins(base):
+                        log_line(base, 'Patched agy bridge plugin schema handling', key)
                 if stopping:
                     break
                 if not stopping:

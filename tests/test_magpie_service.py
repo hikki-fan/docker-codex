@@ -81,6 +81,57 @@ class MagpieServiceTests(unittest.TestCase):
             self.assertTrue((self.state / name).is_dir())
         self.assertGreaterEqual(len(key), 16)
 
+    def test_prepare_selects_agy_executable_and_preserves_override(self):
+        executable = self.tools / "agy/current/bin/agy"
+        executable.parent.mkdir(parents=True)
+        executable.touch(mode=0o755)
+        self.env.pop("AGY_PATH", None)
+        with self.service_env():
+            self.assertEqual(service.prepare()[1]["AGY_PATH"], str(executable))
+            with patch.dict(os.environ, {"AGY_PATH": "/custom/agy"}):
+                self.assertEqual(service.prepare()[1]["AGY_PATH"], "/custom/agy")
+
+    def test_prepare_sets_bridge_timeouts_and_refreshes_stale_context_unlock(self):
+        executable = self.tools / "agy/current/bin/agy"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"new-agy-binary-content")
+        executable.chmod(0o755)
+        cli = (self.state / "config/magpie/plugins/node_modules/"
+               "@magpie-community/opencode-antigravity-bridge/bin/agy-bridge.mjs")
+        cli.parent.mkdir(parents=True)
+        cli.write_text("// fake cli\n", encoding="utf-8")
+        manifest = self.state / "config/magpie-agy-bridge/context-unlock/manifest.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({
+            "enabled": True,
+            "source": {"path": str(executable), "size": 1, "mtimeMs": 0},
+        }), encoding="utf-8")
+
+        self.env.pop("AGY_PATH", None)
+        self.env.pop("AGY_BRIDGE_IDLE_MS", None)
+        self.env.pop("AGY_BRIDGE_START_TIMEOUT_MS", None)
+        with self.service_env(), \
+             patch.object(service.shutil, "which", return_value="/usr/bin/node"), \
+             patch.object(service.subprocess, "run") as mock_run:
+            mock_run.return_value.returncode = 0
+            _, child_env, _ = service.prepare()
+            self.assertEqual(child_env["AGY_BRIDGE_IDLE_MS"], "1800000")
+            self.assertEqual(child_env["AGY_BRIDGE_START_TIMEOUT_MS"], "90000")
+            mock_run.assert_called_once()
+            self.assertEqual(mock_run.call_args.args[0], ["/usr/bin/node", str(cli), "context", "unlock"])
+
+            # Fresh manifest matching size & mtime should not trigger another unlock.
+            st = executable.stat()
+            manifest.write_text(json.dumps({
+                "enabled": True,
+                "source": {"path": str(executable), "size": st.st_size, "mtimeMs": st.st_mtime * 1000.0},
+            }), encoding="utf-8")
+            mock_run.reset_mock()
+            with patch.dict(os.environ, {"AGY_BRIDGE_IDLE_MS": "600000"}):
+                _, overridden_env, _ = service.prepare()
+            self.assertEqual(overridden_env["AGY_BRIDGE_IDLE_MS"], "600000")
+            mock_run.assert_not_called()
+
     def test_prepare_preserves_explicit_account_discovery_env(self):
         for value in ("1", "0"):
             with self.subTest(value=value):
@@ -133,6 +184,88 @@ class MagpieServiceTests(unittest.TestCase):
         self.assertEqual(key_path.read_text(), "operator-supplied-test-key\n")
         self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(settings_path.read_bytes(), original_settings)
+
+    def test_prepare_patches_agy_plugin_tool_summary_and_required_dedup(self):
+        pkg_dir = self.state / "config/magpie/plugins/node_modules/@magpie-community/opencode-antigravity-bridge"
+        pkg_dir.mkdir(parents=True)
+        index_mjs = pkg_dir / "index.mjs"
+        tool_schema_mjs = pkg_dir / "tool-schema.mjs"
+        index_mjs.write_text(
+            '    if (name === "run_command" && tool.inputSchema?.properties?.toolSummary && !Object.hasOwn(args, "toolSummary")) {\n'
+            '      args = { ...args, toolSummary: "Run command" }\n'
+            '    }\n'
+            '    if (tool.name === "run_command" && Array.isArray(inputSchema.required)) {\n'
+            '      inputSchema.required = inputSchema.required.filter((key) => key !== "toolSummary")\n'
+            '    }\n',
+            encoding="utf-8",
+        )
+        tool_schema_mjs.write_text(
+            '    if (Array.isArray(schema.required)) {\n'
+            '      out.required = schema.required.filter(key => typeof key === "string")\n'
+            '      out.type ??= "object"\n'
+            '    }\n',
+            encoding="utf-8",
+        )
+
+        with self.service_env():
+            service.prepare()
+
+        patched_idx = index_mjs.read_text(encoding="utf-8")
+        patched_ts = tool_schema_mjs.read_text(encoding="utf-8")
+        self.assertNotIn('tool.name === "run_command"', patched_idx)
+        self.assertIn('name === "run_command" ? "Run command" : name', patched_idx)
+        self.assertIn('new Set(schema.required.filter', patched_ts)
+
+    def test_prepare_patches_agy_bridge_092_concurrency_and_deferred_emit(self):
+        pkg_dir = self.state / "config/magpie/plugins/node_modules/@magpie-community/opencode-antigravity-bridge"
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "package.json").write_text(
+            json.dumps({"name": "@magpie-community/opencode-antigravity-bridge", "version": "0.9.2"}),
+            encoding="utf-8",
+        )
+        index_mjs = pkg_dir / "index.mjs"
+        index_mjs.write_text(
+            'class ConflictError extends Error {}\n'
+            '  if (existing.waitingForCancel) {\n'
+            '    throw new BusyError("agy bridge: this identical prompt is already being acquired or running")\n'
+            '  }\n'
+            '  if (!existing.terminal) {\n'
+            '    throw new BusyError("agy bridge: this identical prompt is already being acquired or running")\n'
+            '  }\n'
+            '          if (event.type === "tool") {\n'
+            '            emitToolUse(event.call)\n'
+            '            // Calls agy issued together leave in the same response.\n'
+            '            while (turn.events[0]?.type === "tool") emitToolUse(turn.events.shift().call)\n'
+            '            const usage = await settleUsage(proc, turn, step, responseContent)\n'
+            '            if (finished) return\n'
+            '          }\n'
+            '                  if (turn.attached) throw new BusyError("agy bridge: this conversation already has an active response")\n'
+            '                  const rawResults = []\n'
+            '                      if (turn.attached) throw new BusyError("agy bridge: this conversation already has an active response")\n'
+            '                    return jsonError(409, "agy bridge: no active MCP call matches these tool results")\n',
+            encoding="utf-8",
+        )
+
+        service._PATCH_SEEN.clear()
+        with self.service_env():
+            service.prepare()
+        first_pass = index_mjs.read_text(encoding="utf-8")
+
+        self.assertEqual(first_pass.count('"duplicate_prompt_in_flight"'), 2)
+        self.assertNotIn("this identical prompt is already being acquired", first_pass)
+        self.assertIn("const initialCalls = [event.call]", first_pass)
+        self.assertIn("for (const call of initialCalls) emitToolUse(call)", first_pass)
+        self.assertGreater(
+            first_pass.index("for (const call of initialCalls) emitToolUse(call)"),
+            first_pass.index("await settleUsage(proc, turn, step, ["),
+        )
+        self.assertEqual(first_pass.count('"tool_continuation_conflict"'), 2)
+        self.assertIn('"tool_owner_missing", true', first_pass)
+
+        # Re-running against an already-patched file must be a clean no-op.
+        service._PATCH_SEEN.clear()
+        self.assertFalse(service.patch_agy_plugins(self.state))
+        self.assertEqual(index_mjs.read_text(encoding="utf-8"), first_pass)
 
     def test_status_and_protected_logs_never_reveal_web_key(self):
         self.install_fake_magpie(

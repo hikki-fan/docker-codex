@@ -65,13 +65,18 @@ COPY docker/codex-terminal-guard.py /opt/codex/bin/codex-terminal-guard.py
 COPY docker/codex-terminal-idle.cjs /opt/codex/bin/codex-terminal-idle.cjs
 COPY docker/codex-terminal-proxy.cjs /opt/codex/bin/codex-terminal-proxy.cjs
 COPY docker/codex-relay-wrapper /opt/codex/bin/codex-relay
+COPY docker/codex-relay-history-fix.py docker/codex-relay-history-helper.js /opt/codex/bin/
 COPY docker/agy-wrapper /opt/codex/bin/agy
 COPY docker/magpie-wrapper /opt/codex/bin/magpie
 COPY docker/codex-tools /usr/local/bin/codex-tools
 COPY docker/codex-magpie /usr/local/bin/codex-magpie
+COPY docker/codex-agent-console docker/magpie-agent-console-bridge.cjs /usr/local/bin/
+COPY docker/t3-magpie-quota docker/t3-magpie-quota-setup.py /opt/codex/bin/
+COPY docker/t3-agy-bridge /opt/codex/bin/t3-agy-bridge
 COPY docker/codex-dsh-web /usr/local/bin/codex-dsh-web
 COPY docker/codex-path.sh /etc/profile.d/codex-path.sh
-RUN chmod +x /opt/codex/bin/* /usr/local/bin/codex-real /usr/local/bin/codex-tools /usr/local/bin/codex-magpie /usr/local/bin/codex-dsh-web
+RUN chmod +x /opt/codex/bin/* /usr/local/bin/codex-real /usr/local/bin/codex-tools /usr/local/bin/codex-magpie /usr/local/bin/codex-agent-console /usr/local/bin/magpie-agent-console-bridge.cjs /usr/local/bin/codex-dsh-web && \
+    chmod 0644 /opt/codex/bin/codex-relay-history-helper.js /opt/codex/bin/t3-magpie-quota-setup.py
 
 # AGY_VERSION invalidates this layer when the upstream Antigravity release changes.
 # The official installer downloads the current binary and verifies its SHA-512 digest.

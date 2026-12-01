@@ -3,6 +3,7 @@ services:
     image: ${DOCKERHUB_USERNAME:-limairui}/codex-dev:latest
     pull_policy: missing
     container_name: codex
+    hostname: ${CODEX_HOSTNAME:-nas}
     restart: unless-stopped
     init: true
     entrypoint: ["/bin/bash", "/workspace/docker-codex/docker/start-codex-container.sh"]
@@ -17,7 +18,7 @@ services:
     ports:
       - "8787:8787"
       - "127.0.0.1:3430:3430"
-      - "${T3CODE_HOST_BIND:-127.0.0.1}:3773:3773"
+      - "${T3CODE_HOST_BIND:-0.0.0.0}:3773:3773"
       - "${DSH_WEB_HOST_BIND:-127.0.0.1}:3080:3080"
     environment:
       - TZ=Asia/Shanghai
@@ -25,7 +26,7 @@ services:
       - CODEX_MAGPIE_ENABLED=${CODEX_MAGPIE_ENABLED:-true}
       - CODEX_MAGPIE_DIR=/home/codex/.local/share/codex-magpie
       - CODEX_TOOLS_ROOT=/home/codex/.local/share/codex-tools
-      - T3CODE_ENABLED=${T3CODE_ENABLED:-false}
+      - T3CODE_ENABLED=${T3CODE_ENABLED:-true}
       - DSH_WEB_ENABLED=${DSH_WEB_ENABLED:-false}
       - DSH_WEB_PUBLIC_URL=${DSH_WEB_PUBLIC_URL:-https://localhost:3080/}
       - CODEX_SUPERVISOR_ENABLED=${CODEX_SUPERVISOR_ENABLED:-true}

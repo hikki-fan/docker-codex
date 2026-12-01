@@ -59,6 +59,14 @@ provider instances and a model catalog; it is not run automatically and does
 not change the terminal Codex model list. Use
 `magpie visible t3code <provider-or-family>` to narrow T3's Magpie catalog.
 
+When Magpie and T3 are both enabled, startup registers a local read-only
+`Magpie subscriptions` usage source in T3. It reads Codex and Antigravity
+subscription windows from Magpie and leaves model routing independent of the
+usage source. The adapter listens on `127.0.0.1:3774`, uses a dedicated key
+under T3's private data directory, and needs no published port. Grok uses
+T3's native limits. API balances and Codex reset-credit actions stay in Magpie.
+The source can be disabled in T3's provider settings.
+
 ## Files
 
 ```text
@@ -234,11 +242,6 @@ codex resume --remote unix://
 ```
 
 Then it starts a shell inside a detached `tmux` session named `codex`.
-
-The startup script also restores the unified Agent Executor Gateway client and
-starts its singleton watchdog from `/workspace/agent-executor-gateway`. The
-retired legacy ACP bridge is intentionally not started, so AGY and Grok remain
-available through the generic `/v1/executors/*` production API after rebuilds.
 
 ## Account Supervisor
 
