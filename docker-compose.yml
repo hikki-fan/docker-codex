@@ -26,6 +26,9 @@ services:
       - CODEX_MAGPIE_DIR=/home/codex/.local/share/codex-magpie
       - CODEX_TOOLS_ROOT=/home/codex/.local/share/codex-tools
       - T3CODE_ENABLED=${T3CODE_ENABLED:-true}
+      - T3_BARK_ENABLED=${T3_BARK_ENABLED:-true}
+      - T3_BARK_SERVER_URL=${T3_BARK_SERVER_URL:-}
+      - T3_BARK_APP_SCHEME=${T3_BARK_APP_SCHEME:-t3code}
       - DSH_WEB_ENABLED=${DSH_WEB_ENABLED:-false}
       - DSH_WEB_PUBLIC_URL=${DSH_WEB_PUBLIC_URL:-https://localhost:3080/}
       - CODEX_SUPERVISOR_ENABLED=${CODEX_SUPERVISOR_ENABLED:-true}

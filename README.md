@@ -6,6 +6,11 @@ The image installs `@openai/codex`, DeepSeek Harness (`dsh`, pinned to `0.2.2-rc
 
 It also includes common terminal tools and `bubblewrap` for sandbox support. The compose file grants the container the extra sandbox permissions bubblewrap needs inside Docker.
 
+Grok Build `1.0.100` ships as a checksum-pinned fallback. The launcher
+prefers the `grok` binary in the persistent Grok home when available, and
+Magpie can use the bundled binary when that home has no executable. Grok
+credentials stay in the persisted home or the Magpie account directory.
+
 ## DeepSeek Harness
 
 The image includes DeepSeek Harness (`dsh`), pinned to `0.2.2-rc.1` through
@@ -66,6 +71,21 @@ usage source. The adapter listens on `127.0.0.1:3774`, uses a dedicated key
 under T3's private data directory, and needs no published port. Grok uses
 T3's native limits. API balances and Codex reset-credit actions stay in Magpie.
 The source can be disabled in T3's provider settings.
+
+For iOS push notifications via a self-hosted or public Bark server (without
+T3 Connect), the `t3-bark-pusher` sidecar starts inside a lightweight 2-second
+auto-restart watchdog alongside `t3 serve` when `T3_BARK_ENABLED=true`. It
+mirrors T3 Code's native completion gating, uses `--confirm-delay` (default `5`
+seconds) to suppress intermediate multi-agent runs while keeping waiting and
+failure alerts immediate, and sends Bark's `markdown` field by default (toggle
+with `--markdown true|false`) alongside a stripped plain-text `body` fallback.
+Configure your server URL, device key, and iOS app URL scheme (`t3code`,
+`t3code-preview`, or `t3code-dev`), then send a test notification:
+
+```bash
+docker exec codex t3-bark-pusher configure --server-url http://172.30.0.1:8980 --device-key "<KEY>" --scheme t3code --confirm-delay 5
+docker exec codex t3-bark-pusher test
+```
 
 ## Files
 

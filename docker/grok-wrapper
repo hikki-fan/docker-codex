@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+grok_home="${GROK_HOME:-${HOME}/.grok}"
+if [ -x "$grok_home/bin/grok" ]; then
+    exec "$grok_home/bin/grok" "$@"
+fi
+exec /opt/grok/bin/grok "$@"

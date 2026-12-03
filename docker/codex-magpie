@@ -230,6 +230,12 @@ def prepare():
             env.setdefault('AGY_PATH', str(executable))
             break
     env.setdefault('AGY_BRIDGE_IDLE_MS', '1800000')
+    # The Grok plugin requires an explicitly configured path for binaries
+    # outside .grok. Keep any existing CLI home and operator override first.
+    grok_home = Path(env.get('GROK_HOME') or (Path.home() / '.grok'))
+    bundled_grok = Path('/opt/grok/bin/grok')
+    if not os.access(grok_home / 'bin/grok', os.X_OK) and os.access(bundled_grok, os.X_OK):
+        env.setdefault('GROK_BIN_DIR', str(bundled_grok.parent))
     env.setdefault('AGY_BRIDGE_START_TIMEOUT_MS', '90000')
     refresh_agy_context_unlock(base, env)
     return base, env, key

@@ -1,0 +1,2131 @@
+#!/usr/bin/env python3
+"""Read-only SQLite WAL sidecar that pushes T3 Code events to Bark."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sqlite3
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+DEFAULT_T3_HOME = Path(os.environ.get("T3CODE_HOME") or "/home/codex/.t3")
+DEFAULT_SERVER_PORT = 8980
+DEFAULT_GATEWAY_FALLBACK = "172.30.0.1"
+DEFAULT_EVENTS = ["completed", "failed", "waiting"]
+VALID_STYLES = ("official-zh", "official-en", "official-redacted")
+DEFAULT_STYLE = "official-zh"
+DEFAULT_CONFIRM_DELAY_SECONDS = 5.0
+ACTIVE_RUN_STATUSES = ("preparing", "starting", "running", "waiting")
+ACTIVE_WORK_ITEM_STATUSES = ("pending", "running", "waiting")
+SETTLED_ITEM_STATUSES = ("completed", "interrupted", "failed", "cancelled")
+DEFAULT_SOUNDS = {
+    "completed": "glass",
+    "failed": "minuet",
+    "waiting": "bell",
+}
+MAX_DEDUPE_KEYS = 256
+MAX_BODY_CHARS = 160
+MAX_MARKDOWN_CHARS = 500
+MAX_MARKDOWN_BYTES = 1500
+MAX_SUBTITLE_TITLE_CHARS = 60
+POLL_INTERVAL_SECONDS = 1.0
+FALLBACK_SCAN_SECONDS = 5.0
+HTTP_TIMEOUT_SECONDS = 8.0
+RETRY_DELAYS_SECONDS = (0.5, 1.5)
+CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
+def write_private(path: Path, value: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(value)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def detect_default_gateway(route_path: Path = Path("/proc/net/route")) -> str:
+    try:
+        lines = route_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return DEFAULT_GATEWAY_FALLBACK
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "00000000":
+            gw_hex = parts[2]
+            if len(gw_hex) == 8:
+                try:
+                    return ".".join(str(int(gw_hex[i : i + 2], 16)) for i in (6, 4, 2, 0))
+                except ValueError:
+                    continue
+    return DEFAULT_GATEWAY_FALLBACK
+
+
+def default_server_url() -> str:
+    return f"http://{detect_default_gateway()}:{DEFAULT_SERVER_PORT}"
+
+
+def parse_bool(value: object, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def parse_device_keys(raw: object) -> list[str]:
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, list):
+        items = [str(item) for item in raw if item is not None]
+    else:
+        items = []
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        key = item.strip()
+        if key and key not in seen:
+            seen.add(key)
+            result.append(key)
+    return result
+
+
+def mask_key(key: str) -> str:
+    if len(key) <= 6:
+        return "*" * len(key)
+    return f"{key[:3]}***{key[-3:]}"
+
+
+def parse_iso_datetime(text: object) -> datetime | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    normalized = text.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def format_duration(seconds: float | None) -> str | None:
+    if seconds is None or seconds < 0:
+        return None
+    total = int(round(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"耗时 {hours}h{minutes}m{secs}s"
+    if minutes > 0:
+        return f"耗时 {minutes}m{secs}s"
+    return f"耗时 {secs}s"
+
+
+def truncate_text(text: str, max_chars: int) -> str:
+    collapsed = re.sub(r"\s+", " ", text).strip()
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[: max(0, max_chars - 1)].rstrip() + "…"
+
+
+_MD_IMAGE_RE = re.compile(r"!\[([^\[\]\n]*)\]\([^)\n]+\)")
+_MD_LOCAL_LINK_RE = re.compile(r"(?<!!)\[([^\[\]\n]+)\]\(((?:file://|/)[^)\s]+)\)")
+_MD_ALL_LINK_RE = re.compile(r"(?<!!)\[([^\[\]\n]+)\]\([^)\n]+\)")
+_FENCE_LINE_RE = re.compile(r"(?m)^[ \t]*```")
+
+
+def _truncate_multiline_budget(text: str, max_chars: int, max_bytes: int) -> str:
+    if len(text) <= max_chars and len(text.encode("utf-8")) <= max_bytes:
+        return text
+
+    suffix = "…"
+    suffix_chars = len(suffix)
+    suffix_bytes = len(suffix.encode("utf-8"))
+    char_limit = max(0, max_chars - suffix_chars)
+    byte_limit = max(0, max_bytes - suffix_bytes)
+
+    cut_idx = 0
+    used_bytes = 0
+    for ch in text:
+        if cut_idx >= char_limit:
+            break
+        ch_bytes = len(ch.encode("utf-8"))
+        if used_bytes + ch_bytes > byte_limit:
+            break
+        used_bytes += ch_bytes
+        cut_idx += 1
+
+    prefix = text[:cut_idx]
+    min_break = max(1, cut_idx // 2)
+    nl_pos = prefix.rfind("\n")
+    sp_pos = prefix.rfind(" ")
+    best_break = max(nl_pos, sp_pos)
+    if best_break >= min_break:
+        prefix = prefix[:best_break]
+
+    trimmed = prefix.rstrip()
+    if not trimmed:
+        return text[:cut_idx].rstrip()
+    return trimmed + suffix
+
+
+def normalize_push_markdown(
+    text: str,
+    max_chars: int = MAX_MARKDOWN_CHARS,
+    max_bytes: int = MAX_MARKDOWN_BYTES,
+) -> str:
+    if not isinstance(text, str):
+        return ""
+    s = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not s:
+        return ""
+
+    s = _MD_IMAGE_RE.sub(lambda m: f"[{m.group(1).strip()}]" if m.group(1).strip() else "[图片]", s)
+
+    def _replace_local_link(match: re.Match[str]) -> str:
+        label = match.group(1).strip()
+        if not label:
+            return ""
+        if label.startswith("`") and label.endswith("`") and len(label) >= 2:
+            return label
+        return f"`{label.replace('`', '')}`"
+
+    s = _MD_LOCAL_LINK_RE.sub(_replace_local_link, s)
+    s = re.sub(r"\n{3,}", "\n\n", s).strip()
+    if not s:
+        return ""
+
+    if len(s) <= max_chars and len(s.encode("utf-8")) <= max_bytes:
+        return s
+
+    closing = "\n```"
+    candidate = _truncate_multiline_budget(s, max_chars, max_bytes)
+    if len(_FENCE_LINE_RE.findall(candidate)) % 2 == 1:
+        budget_chars = max(0, max_chars - len(closing))
+        budget_bytes = max(0, max_bytes - len(closing.encode("utf-8")))
+        candidate = _truncate_multiline_budget(s, budget_chars, budget_bytes)
+        if len(_FENCE_LINE_RE.findall(candidate)) % 2 == 1:
+            candidate = candidate + closing
+    return candidate
+
+
+def strip_markdown_to_plain(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    s = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not s.strip():
+        return ""
+
+    # Preserve fenced code block & inline code contents so identifiers (e.g. snake_case) stay intact
+    preserved: list[str] = []
+
+    def _stash(val: str) -> str:
+        idx = len(preserved)
+        preserved.append(val)
+        return f"\x00MD{idx}\x00"
+
+    def _strip_fenced(match: re.Match[str]) -> str:
+        inner = match.group(1).strip("\n")
+        return _stash(inner) if inner else ""
+
+    s = re.sub(r"(?ms)^[ \t]*```[^\n]*\n(.*?)^[ \t]*```[ \t]*$", _strip_fenced, s)
+    s = re.sub(r"(?m)^[ \t]*```[^\n]*\n?", "", s)
+    s = re.sub(r"`([^`\n]+)`", lambda m: _stash(m.group(1)), s)
+
+    s = _MD_IMAGE_RE.sub(lambda m: m.group(1).strip() or "[图片]", s)
+    s = _MD_ALL_LINK_RE.sub(r"\1", s)
+    s = re.sub(r"(?m)^[ \t]*(?:[-*_][ \t]*){3,}$", "", s)
+    s = re.sub(r"(?m)^[ \t]*#{1,6}[ \t]+", "", s)
+    s = re.sub(r"(?m)^[ \t]*(?:>[ \t]*)+", "", s)
+    s = re.sub(r"(?im)^[ \t]*[-*+][ \t]+\[x\][ \t]+", "☑ ", s)
+    s = re.sub(r"(?m)^[ \t]*[-*+][ \t]+\[[ \t]\][ \t]+", "☐ ", s)
+    s = re.sub(r"(?m)^[ \t]*[-*+][ \t]+", "• ", s)
+
+    s = re.sub(r"\*\*([^\n]+?)\*\*", r"\1", s)
+    s = re.sub(r"__([^\n]+?)__", r"\1", s)
+    s = re.sub(r"~~([^\n]+?)~~", r"\1", s)
+    s = re.sub(r"(?<!\w)\*([^\s*\n](?:[^\n]*?[^\s*\n])?)\*(?!\w)", r"\1", s)
+    s = re.sub(r"(?<!\w)_([^\s_\n](?:[^\n]*?[^\s_\n])?)_(?!\w)", r"\1", s)
+
+    for idx, val in enumerate(preserved):
+        s = s.replace(f"\x00MD{idx}\x00", val)
+    return s.strip()
+
+
+def clean_opt_str(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def resolve_style(raw_style: object) -> str:
+    if isinstance(raw_style, str):
+        norm = raw_style.strip().lower()
+        if norm in VALID_STYLES:
+            return norm
+    return DEFAULT_STYLE
+
+
+STYLE_COPY = {
+    "official-zh": {
+        "completed_title": "会话已完成",
+        "completed_body_fallback": "查看已完成的任务。",
+        "failed_title": "会话失败",
+        "usage_limit_title": "已达到用量上限",
+        "failed_body_fallback": "智能体运行失败。",
+        "input_title": "需要输入",
+        "input_body_fallback": "打开会话以回复智能体。",
+        "approval_title": "需要批准",
+        "approval_body_fallback": "打开会话以查看待批准请求。",
+        "test_title": "测试通知",
+        "test_body": "点击打开会话。",
+        "test_markdown": "**推送连通正常**，点击打开 `T3 Code` 会话：\n- 支持标题、**加粗** 与 `行内代码` 渲染\n- 通知扩展自动整理多行排版",
+        "test_thread_fallback": "连通性测试",
+        "untitled_thread": "未命名会话",
+        "sep": "：",
+    },
+    "official-en": {
+        "completed_title": "Thread completed",
+        "completed_body_fallback": "Review the completed task.",
+        "failed_title": "Thread failed",
+        "usage_limit_title": "Usage limit reached",
+        "failed_body_fallback": "The agent run failed.",
+        "input_title": "Input needed",
+        "input_body_fallback": "Open the thread to answer the agent.",
+        "approval_title": "Approval needed",
+        "approval_body_fallback": "Open the thread to review the pending approval.",
+        "test_title": "Test notification",
+        "test_body": "Tap to open the thread.",
+        "test_markdown": "**Push connected**, tap to open `T3 Code` thread:\n- Supports headings, **bold**, and `inline code`\n- Notification extension cleans up multi-line formatting",
+        "test_thread_fallback": "Connectivity test",
+        "untitled_thread": "Untitled thread",
+        "sep": ": ",
+    },
+}
+STYLE_COPY["official-redacted"] = STYLE_COPY["official-zh"]
+
+
+def is_private_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    host = hostname.strip("[]").lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        return True
+    if "." not in host:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in CGNAT_NETWORK)
+
+
+def load_json_dict(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def pusher_dir(t3_home: Path) -> Path:
+    return t3_home / "userdata" / "bark-pusher"
+
+
+def config_path(t3_home: Path) -> Path:
+    return pusher_dir(t3_home) / "config.json"
+
+
+def state_path(t3_home: Path) -> Path:
+    return pusher_dir(t3_home) / "state.json"
+
+
+def lock_path(t3_home: Path) -> Path:
+    return pusher_dir(t3_home) / "pusher.lock"
+
+
+def db_path(t3_home: Path) -> Path:
+    return t3_home / "userdata" / "statev2.sqlite"
+
+
+def read_environment_id(t3_home: Path) -> str:
+    env_file = t3_home / "userdata" / "environment-id"
+    try:
+        return env_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def resolve_config(t3_home: Path, env: dict[str, str] | None = None) -> dict:
+    environ = os.environ if env is None else env
+    raw = load_json_dict(config_path(t3_home))
+
+    enabled = parse_bool(
+        raw["enabled"] if "enabled" in raw else environ.get("T3_BARK_ENABLED", "true"),
+        default=True,
+    )
+
+    raw_server = raw.get("server_url") or environ.get("T3_BARK_SERVER_URL") or default_server_url()
+    server_url = str(raw_server).strip().rstrip("/")
+
+    if "device_keys" in raw:
+        keys = parse_device_keys(raw.get("device_keys"))
+    elif "device_key" in raw:
+        keys = parse_device_keys(raw.get("device_key"))
+    else:
+        keys = parse_device_keys(environ.get("T3_BARK_DEVICE_KEY", ""))
+
+    app_scheme = str(
+        raw.get("app_scheme") or environ.get("T3_BARK_APP_SCHEME") or "t3code"
+    ).strip() or "t3code"
+
+    raw_style = raw.get("style") if "style" in raw else environ.get("T3_BARK_STYLE")
+    style = resolve_style(raw_style)
+
+    raw_min_dur = raw.get("min_duration_seconds")
+    if raw_min_dur is None:
+        raw_min_dur = environ.get("T3_BARK_MIN_DURATION_SEC", 0)
+    try:
+        min_duration_seconds = max(0.0, float(raw_min_dur))
+    except (TypeError, ValueError):
+        min_duration_seconds = 0.0
+
+    raw_confirm_delay = raw.get("completion_confirm_seconds")
+    if raw_confirm_delay is None:
+        raw_confirm_delay = environ.get("T3_BARK_CONFIRM_DELAY_SEC", DEFAULT_CONFIRM_DELAY_SECONDS)
+    try:
+        completion_confirm_seconds = max(0.0, float(raw_confirm_delay))
+    except (TypeError, ValueError):
+        completion_confirm_seconds = DEFAULT_CONFIRM_DELAY_SECONDS
+
+    raw_events = raw.get("events")
+    if isinstance(raw_events, list) and all(isinstance(x, str) for x in raw_events):
+        events = [x.strip() for x in raw_events if x.strip()]
+    else:
+        events = list(DEFAULT_EVENTS)
+
+    level_completed = str(raw.get("level_completed") or "active").strip() or "active"
+    markdown = parse_bool(
+        raw["markdown"] if "markdown" in raw else environ.get("T3_BARK_MARKDOWN", "true"),
+        default=True,
+    )
+
+    sounds = dict(DEFAULT_SOUNDS)
+    if isinstance(raw.get("sounds"), dict):
+        for k, v in raw["sounds"].items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                sounds[k] = v.strip()
+
+    return {
+        "enabled": enabled,
+        "server_url": server_url,
+        "device_keys": keys,
+        "app_scheme": app_scheme,
+        "style": style,
+        "min_duration_seconds": min_duration_seconds,
+        "completion_confirm_seconds": completion_confirm_seconds,
+        "markdown": markdown,
+        "events": events,
+        "level_completed": level_completed,
+        "sounds": sounds,
+    }
+
+
+def build_deep_link(app_scheme: str, environment_id: str, thread_id: str | None) -> str:
+    scheme = (app_scheme or "t3code").strip()
+    if environment_id and thread_id:
+        env_seg = urllib.parse.quote(environment_id, safe="")
+        thread_seg = urllib.parse.quote(thread_id, safe="")
+        return f"{scheme}://threads/{env_seg}/{thread_seg}"
+    return f"{scheme}://"
+
+
+def send_bark_push(
+    server_url: str,
+    payload: dict,
+    timeout: float = HTTP_TIMEOUT_SECONDS,
+    retry_delays: tuple[float, ...] = RETRY_DELAYS_SECONDS,
+) -> dict:
+    url = f"{server_url.rstrip('/')}/push"
+    parsed = urllib.parse.urlparse(url)
+    use_direct = is_private_host(parsed.hostname)
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if use_direct
+        else urllib.request.build_opener()
+    )
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    attempts = 1 + len(retry_delays)
+    last_error: Exception | None = None
+
+    for attempt in range(attempts):
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                raw_resp = response.read().decode("utf-8", errors="replace")
+                status = getattr(response, "status", response.getcode())
+                if status >= 400:
+                    raise urllib.error.HTTPError(url, status, raw_resp, response.headers, None)
+                try:
+                    parsed_resp = json.loads(raw_resp) if raw_resp.strip() else {}
+                except ValueError:
+                    parsed_resp = {"raw": raw_resp}
+                if isinstance(parsed_resp, dict) and parsed_resp.get("code") not in (None, 200):
+                    raise RuntimeError(f"Bark returned error code {parsed_resp.get('code')}: {parsed_resp.get('message')}")
+                return parsed_resp if isinstance(parsed_resp, dict) else {"raw": raw_resp}
+        except Exception as exc:
+            last_error = exc
+            if attempt < len(retry_delays):
+                time.sleep(retry_delays[attempt])
+
+    assert last_error is not None
+    raise last_error
+
+
+def open_sqlite_ro(sqlite_file: Path) -> sqlite3.Connection:
+    uri = f"file:{urllib.parse.quote(str(sqlite_file))}?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=5.0)
+
+
+def safe_json_loads(raw: object) -> dict:
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        loaded = json.loads(raw)
+        return loaded if isinstance(loaded, dict) else {}
+    except ValueError:
+        return {}
+
+
+class DedupeCache:
+    def __init__(self, initial: list[str] | None = None, maxlen: int = MAX_DEDUPE_KEYS):
+        self._maxlen = maxlen
+        self._items: list[str] = []
+        self._seen: set[str] = set()
+        for key in initial or []:
+            if isinstance(key, str) and key and key not in self._seen:
+                self._items.append(key)
+                self._seen.add(key)
+        self._trim()
+
+    def _trim(self) -> None:
+        while len(self._items) > self._maxlen:
+            oldest = self._items.pop(0)
+            self._seen.discard(oldest)
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._seen
+
+    def add(self, key: str) -> None:
+        if not key or key in self._seen:
+            return
+        self._items.append(key)
+        self._seen.add(key)
+        self._trim()
+
+    def to_list(self) -> list[str]:
+        return list(self._items)
+
+
+def normalize_pending_completions(raw: object) -> dict[str, dict]:
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, dict] = {}
+    for tid, entry in raw.items():
+        if not isinstance(tid, str) or not tid or not isinstance(entry, dict):
+            continue
+        confirm_after = entry.get("confirm_after")
+        if not isinstance(confirm_after, str) or not confirm_after.strip():
+            continue
+        run_payload = entry.get("run_payload")
+        result[tid] = {
+            "run_id": str(entry.get("run_id") or ""),
+            "run_payload": run_payload if isinstance(run_payload, dict) else {},
+            "confirm_after": confirm_after,
+        }
+    return result
+
+
+def load_state(
+    t3_home: Path, conn: sqlite3.Connection | None = None
+) -> tuple[int, DedupeCache, dict[str, dict], bool]:
+    s_path = state_path(t3_home)
+    if s_path.is_file():
+        raw = load_json_dict(s_path)
+        seq = raw.get("last_sequence", 0)
+        try:
+            last_seq = max(0, int(seq))
+        except (TypeError, ValueError):
+            last_seq = 0
+        dedupe = DedupeCache(raw.get("sent_dedupe") if isinstance(raw.get("sent_dedupe"), list) else [])
+        pending = normalize_pending_completions(raw.get("pending_completions"))
+        return last_seq, dedupe, pending, False
+
+    max_seq = 0
+    if conn is not None:
+        row = conn.execute("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events").fetchone()
+        if row and row[0] is not None:
+            max_seq = int(row[0])
+    dedupe = DedupeCache()
+    pending: dict[str, dict] = {}
+    save_state(t3_home, max_seq, dedupe, pending)
+    return max_seq, dedupe, pending, True
+
+
+def save_state(
+    t3_home: Path,
+    last_sequence: int,
+    dedupe: DedupeCache,
+    pending_completions: dict[str, dict] | None = None,
+) -> None:
+    payload: dict[str, object] = {
+        "last_sequence": int(last_sequence),
+        "sent_dedupe": dedupe.to_list(),
+    }
+    if pending_completions:
+        payload["pending_completions"] = pending_completions
+    write_private(state_path(t3_home), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def fetch_thread_row(conn: sqlite3.Connection, thread_id: str) -> dict | None:
+    row = conn.execute(
+        "SELECT project_id, title, archived_at, deleted_at, payload_json "
+        "FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+        (thread_id,),
+    ).fetchone()
+    if not row:
+        return None
+    payload = safe_json_loads(row[4])
+    raw_title = row[1] if row[1] is not None else payload.get("title")
+    title = str(raw_title).strip() if isinstance(raw_title, str) else ""
+    return {
+        "thread_id": thread_id,
+        "project_id": row[0],
+        "title": title,
+        "archived_at": row[2] or payload.get("archivedAt"),
+        "deleted_at": row[3] or payload.get("deletedAt"),
+        "payload": payload,
+    }
+
+
+def fetch_project_title(conn: sqlite3.Connection, project_id: str | None) -> str:
+    if not project_id:
+        return ""
+    row = conn.execute(
+        "SELECT title FROM projection_projects WHERE project_id = ?",
+        (project_id,),
+    ).fetchone()
+    if row and isinstance(row[0], str) and row[0].strip():
+        return row[0].strip()
+    return ""
+
+
+def is_thread_active(thread_row: dict | None) -> bool:
+    if not thread_row:
+        return False
+    return not thread_row.get("archived_at") and not thread_row.get("deleted_at")
+
+
+def is_listed_lineage(lineage: object) -> bool:
+    if not isinstance(lineage, dict):
+        return True
+    if lineage.get("relationshipToParent") == "subagent":
+        return False
+    if lineage.get("sideChat") is True:
+        return False
+    return True
+
+
+def resolve_target_thread(conn: sqlite3.Connection, source_thread_id: str) -> tuple[dict, dict] | None:
+    """Return (source_thread_row, target_top_thread_row) if active, else None."""
+    source_row = fetch_thread_row(conn, source_thread_id)
+    if not is_thread_active(source_row):
+        return None
+    assert source_row is not None
+    current = source_row
+    seen = {source_thread_id}
+    while True:
+        lineage = current["payload"].get("lineage")
+        if is_listed_lineage(lineage):
+            break
+        assert isinstance(lineage, dict)
+        parent_id = lineage.get("parentThreadId")
+        if not parent_id or str(parent_id) in seen:
+            root_id = lineage.get("rootThreadId")
+            if root_id and str(root_id) not in seen:
+                parent_id = root_id
+            else:
+                break
+        parent_str = str(parent_id)
+        seen.add(parent_str)
+        parent_row = fetch_thread_row(conn, parent_str)
+        if not is_thread_active(parent_row):
+            return None
+        assert parent_row is not None
+        current = parent_row
+    return source_row, current
+
+
+def _lookup_run_user_message_id(
+    conn: sqlite3.Connection, thread_id: str, run_id: str | None, run_payload: dict | None
+) -> str | None:
+    if isinstance(run_payload, dict):
+        uid = run_payload.get("userMessageId")
+        if isinstance(uid, str) and uid.strip():
+            return uid.strip()
+    if run_id and _table_exists(conn, "orchestration_v2_projection_runs"):
+        row = conn.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ? LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if row:
+            uid = safe_json_loads(row[0]).get("userMessageId")
+            if isinstance(uid, str) and uid.strip():
+                return uid.strip()
+    return None
+
+
+def _is_auto_compaction_payload(payload: dict) -> bool:
+    if payload.get("idleCompaction") is not None:
+        return True
+    raw_text = payload.get("text")
+    if (
+        isinstance(raw_text, str)
+        and raw_text.lstrip().startswith("/compact")
+        and payload.get("createdBy") == "agent"
+        and payload.get("creationSource") == "server"
+    ):
+        return True
+    return False
+
+
+def _is_silent_shell_run(
+    conn: sqlite3.Connection,
+    thread_id: str,
+    run_id: str | None,
+    run_payload: dict | None = None,
+) -> bool:
+    if isinstance(run_payload, dict) and run_payload.get("status") == "failed":
+        return False
+
+    has_idle_compaction = False
+    user_message_id = _lookup_run_user_message_id(conn, thread_id, run_id, run_payload)
+
+    if _table_exists(conn, "orchestration_v2_projection_messages"):
+        msg_row = None
+        if user_message_id:
+            msg_row = conn.execute(
+                "SELECT role, payload_json FROM orchestration_v2_projection_messages "
+                "WHERE message_id = ? LIMIT 1",
+                (user_message_id,),
+            ).fetchone()
+        if not msg_row and run_id:
+            msg_row = conn.execute(
+                "SELECT role, payload_json FROM orchestration_v2_projection_messages "
+                "WHERE thread_id = ? AND run_id = ? AND role = 'user' "
+                "ORDER BY created_at ASC LIMIT 1",
+                (thread_id, run_id),
+            ).fetchone()
+        if msg_row and msg_row[0] == "user":
+            msg_payload = safe_json_loads(msg_row[1])
+            if _is_auto_compaction_payload(msg_payload):
+                has_idle_compaction = True
+
+    if not has_idle_compaction and run_id and _table_exists(conn, "orchestration_v2_projection_turn_items"):
+        um_row = conn.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+            "WHERE thread_id = ? AND run_id = ? AND type = 'user_message' "
+            "ORDER BY ordinal ASC LIMIT 1",
+            (thread_id, run_id),
+        ).fetchone()
+        if um_row and _is_auto_compaction_payload(safe_json_loads(um_row[0])):
+            has_idle_compaction = True
+
+    if not has_idle_compaction:
+        return False
+
+    if run_id and _table_exists(conn, "orchestration_v2_projection_turn_items"):
+        failed_comp = conn.execute(
+            "SELECT 1 FROM orchestration_v2_projection_turn_items "
+            "WHERE thread_id = ? AND run_id = ? AND type = 'compaction' AND status = 'failed' LIMIT 1",
+            (thread_id, run_id),
+        ).fetchone()
+        if failed_comp:
+            return False
+
+    return True
+
+
+def _is_background_wake_run(
+    conn: sqlite3.Connection,
+    thread_id: str,
+    run_id: str | None,
+    run_payload: dict | None = None,
+) -> bool:
+    if isinstance(run_payload, dict) and run_payload.get("backgroundWake") is True:
+        return True
+    if not _table_exists(conn, "orchestration_v2_projection_messages"):
+        return False
+    user_message_id = _lookup_run_user_message_id(conn, thread_id, run_id, run_payload)
+    if not user_message_id:
+        return False
+    row = conn.execute(
+        "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id = ? LIMIT 1",
+        (user_message_id,),
+    ).fetchone()
+    if not row:
+        return False
+    mp = safe_json_loads(row[0])
+    notif = mp.get("notification")
+    if not isinstance(notif, dict):
+        return False
+    source = notif.get("source")
+    if not isinstance(source, dict):
+        return False
+    if (
+        source.get("kind") in ("background_task", "background_command", "command", "monitor")
+        and source.get("work") is None
+        and notif.get("outcome") == "updated"
+        and mp.get("delegatedCompletion") is None
+    ):
+        if run_id:
+            steer = conn.execute(
+                "SELECT 1 FROM orchestration_v2_projection_messages "
+                "WHERE run_id = ? AND json_extract(payload_json, '$.createdBy') = 'user' LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if steer:
+                return False
+        return True
+    return False
+
+
+def _pull_request_watch_holds(t_payload: dict) -> bool:
+    pull_requests = t_payload.get("pullRequests")
+    if not isinstance(pull_requests, list):
+        return False
+    for link in pull_requests:
+        if not isinstance(link, dict):
+            continue
+        if link.get("source") == "stack-dismissed":
+            continue
+        watch = link.get("watch")
+        if not isinstance(watch, dict):
+            continue
+        snapshot = link.get("snapshot") if isinstance(link.get("snapshot"), dict) else {}
+        if not (
+            watch.get("checksPending") is False
+            and watch.get("until") != "merged"
+            and snapshot.get("state") != "merged"
+        ):
+            return True
+    return False
+
+
+def thread_holds_or_invalidates_completion(
+    conn: sqlite3.Connection,
+    thread_row: dict,
+    run_id: str,
+    run_payload: dict | None = None,
+) -> str | None:
+    """Return suppression reason string if completion must be held/dropped, else None."""
+    thread_id = thread_row["thread_id"]
+    t_payload = thread_row["payload"]
+
+    # Gate 1: Top-level listed thread lineage check
+    if not is_listed_lineage(t_payload.get("lineage")):
+        return "unlisted_lineage"
+
+    # Gate 2: Silent idleCompaction run filter
+    if _is_silent_shell_run(conn, thread_id, run_id, run_payload):
+        return "silent_idle_compaction"
+
+    has_runs_table = _table_exists(conn, "orchestration_v2_projection_runs")
+
+    # Gate 3: Latest valid run & active/queued continuation run check
+    if has_runs_table:
+        run_rows = conn.execute(
+            "SELECT run_id, ordinal, status, completed_at, payload_json "
+            "FROM orchestration_v2_projection_runs "
+            "WHERE thread_id = ? ORDER BY ordinal DESC, run_id DESC LIMIT 30",
+            (thread_id,),
+        ).fetchall()
+        if run_rows:
+            for r_id, _r_ord, r_status, _r_comp, r_pj in run_rows:
+                if r_status in ACTIVE_RUN_STATUSES:
+                    return "active_run"
+                if r_status == "queued" and safe_json_loads(r_pj).get("queueHeld") not in (1, True):
+                    return "queued_run"
+
+            latest_presented_run_id: str | None = None
+            for cand_id, cand_ord, cand_status, cand_comp, cand_pj in run_rows:
+                cand_payload = safe_json_loads(cand_pj)
+                if cand_status == "queued" and cand_payload.get("queueHeld") in (1, True):
+                    continue
+                if cand_status == "cancelled" and cand_payload.get("startedAt") is None and cand_comp is not None:
+                    has_earlier = any(
+                        o_ord < cand_ord
+                        and o_status != "queued"
+                        and (o_comp is None or o_comp >= cand_comp)
+                        and not _is_silent_shell_run(conn, thread_id, o_id, safe_json_loads(o_pj))
+                        for o_id, o_ord, o_status, o_comp, o_pj in run_rows
+                    )
+                    if has_earlier:
+                        continue
+                if _is_silent_shell_run(conn, thread_id, cand_id, cand_payload):
+                    continue
+                latest_presented_run_id = str(cand_id)
+                break
+
+            if run_id and latest_presented_run_id and latest_presented_run_id != run_id:
+                return "stale_run"
+
+    # Gate 4: Background work holds completion
+    # 4a. turn_items (subagent / dynamic_tool / command_execution)
+    if _table_exists(conn, "orchestration_v2_projection_turn_items"):
+        if has_runs_table:
+            item_rows = conn.execute(
+                "SELECT i.type, i.payload_json, r.status "
+                "FROM orchestration_v2_projection_turn_items i "
+                "LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = i.run_id "
+                "WHERE i.thread_id = ? "
+                "AND i.type IN ('subagent', 'dynamic_tool', 'command_execution') "
+                "AND i.status IN ('pending', 'running', 'waiting')",
+                (thread_id,),
+            ).fetchall()
+        else:
+            item_rows = conn.execute(
+                "SELECT type, payload_json, NULL "
+                "FROM orchestration_v2_projection_turn_items "
+                "WHERE thread_id = ? "
+                "AND type IN ('subagent', 'dynamic_tool', 'command_execution') "
+                "AND status IN ('pending', 'running', 'waiting')",
+                (thread_id,),
+            ).fetchall()
+
+        is_bg_wake: bool | None = None
+        for itype, ip_json, r_status in item_rows:
+            if r_status == "rolled_back":
+                continue
+            ip = safe_json_loads(ip_json)
+            if itype == "subagent":
+                return "pending_subagent_item"
+            if itype == "dynamic_tool":
+                tool_input = ip.get("input")
+                if not (isinstance(tool_input, dict) and tool_input.get("persistent") is True):
+                    return "pending_dynamic_tool"
+            elif itype == "command_execution":
+                if ip.get("awaited") is True:
+                    return "awaited_command"
+                if ip.get("monitor") is True:
+                    if is_bg_wake is None:
+                        is_bg_wake = _is_background_wake_run(conn, thread_id, run_id, run_payload)
+                    if is_bg_wake:
+                        return "monitor_wake"
+
+    # 4b. orchestration_v2_projection_subagents
+    if _table_exists(conn, "orchestration_v2_projection_subagents"):
+        sub_rows = conn.execute(
+            "SELECT origin, status, completion_delivery_state "
+            "FROM orchestration_v2_projection_subagents WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchall()
+        for origin, sub_status, delivery_state in sub_rows:
+            if sub_status in ACTIVE_WORK_ITEM_STATUSES:
+                return "active_subagent"
+            if origin == "app_owned" and sub_status == "completed" and delivery_state == "pending":
+                return "pending_subagent_delivery"
+
+    # 4c. orchestration_v2_projection_provider_threads
+    if _table_exists(conn, "orchestration_v2_projection_provider_threads"):
+        active_pt_id = t_payload.get("activeProviderThreadId")
+        pt_rows = conn.execute(
+            "SELECT provider_thread_id, payload_json "
+            "FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchall()
+        for pt_id, pt_pj in pt_rows:
+            if isinstance(active_pt_id, str) and active_pt_id and pt_id != active_pt_id:
+                continue
+            tasks = safe_json_loads(pt_pj).get("pendingBackgroundTasks")
+            if isinstance(tasks, list):
+                for task in tasks:
+                    if isinstance(task, dict) and (
+                        task.get("awaited") is True or task.get("kind") in ("subagent", "background_task")
+                    ):
+                        return "pending_provider_background_task"
+
+    # 4d. Pull Request watch
+    if _pull_request_watch_holds(t_payload):
+        return "pull_request_watch"
+
+    return None
+
+
+def extract_assistant_raw_text(conn: sqlite3.Connection, thread_id: str, run_id: str | None) -> str | None:
+    row = None
+    if run_id:
+        row = conn.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+            "WHERE thread_id = ? AND run_id = ? AND type = 'assistant_message' "
+            "ORDER BY ordinal DESC LIMIT 1",
+            (thread_id, run_id),
+        ).fetchone()
+    if not row:
+        row = conn.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+            "WHERE thread_id = ? AND type = 'assistant_message' "
+            "ORDER BY ordinal DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+    if row:
+        text = safe_json_loads(row[0]).get("text")
+        if isinstance(text, str) and text.strip():
+            return text
+    return None
+
+
+def extract_assistant_summary(conn: sqlite3.Connection, thread_id: str, run_id: str | None) -> str | None:
+    raw = extract_assistant_raw_text(conn, thread_id, run_id)
+    if raw:
+        plain = strip_markdown_to_plain(raw) or raw
+        return truncate_text(plain, MAX_BODY_CHARS)
+    return None
+
+
+def _is_usage_limit_dict(data: object) -> bool:
+    if not isinstance(data, dict):
+        return False
+    for field in ("kind", "code", "category"):
+        val = data.get(field)
+        if isinstance(val, str) and val.strip().lower() == "usage_limit":
+            return True
+    return False
+
+
+def _text_mentions_usage_limit(text: object) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    lower = text.lower()
+    return "usage limit" in lower or "用量上限" in text
+
+
+def extract_error_raw_info(
+    conn: sqlite3.Connection,
+    thread_id: str,
+    run_id: str | None,
+    run_payload: dict | None = None,
+) -> tuple[str | None, bool]:
+    row = None
+    if run_id:
+        row = conn.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+            "WHERE thread_id = ? AND run_id = ? AND type = 'error' "
+            "ORDER BY ordinal DESC LIMIT 1",
+            (thread_id, run_id),
+        ).fetchone()
+    if not row:
+        row = conn.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+            "WHERE thread_id = ? AND type = 'error' "
+            "ORDER BY ordinal DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+
+    is_usage_limit = False
+    run_candidates: list[str] = []
+    if isinstance(run_payload, dict):
+        if _is_usage_limit_dict(run_payload):
+            is_usage_limit = True
+        run_failure = run_payload.get("failure")
+        if _is_usage_limit_dict(run_failure):
+            is_usage_limit = True
+        if isinstance(run_failure, dict):
+            msg = run_failure.get("message")
+            if isinstance(msg, str) and msg.strip():
+                run_candidates.append(msg)
+        run_error = run_payload.get("error")
+        if _is_usage_limit_dict(run_error):
+            is_usage_limit = True
+        if isinstance(run_error, dict) and isinstance(run_error.get("message"), str) and run_error["message"].strip():
+            run_candidates.append(run_error["message"])
+        elif isinstance(run_error, str) and run_error.strip():
+            run_candidates.append(run_error)
+        if isinstance(run_payload.get("message"), str) and run_payload["message"].strip():
+            run_candidates.append(run_payload["message"])
+
+    item_candidates: list[str] = []
+    if row:
+        item_payload = safe_json_loads(row[0])
+        if _is_usage_limit_dict(item_payload):
+            is_usage_limit = True
+        failure = item_payload.get("failure")
+        if _is_usage_limit_dict(failure):
+            is_usage_limit = True
+        msg = failure.get("message") if isinstance(failure, dict) else None
+        if isinstance(msg, str) and msg.strip():
+            item_candidates.append(msg)
+        title = item_payload.get("title")
+        if isinstance(title, str) and title.strip():
+            item_candidates.append(title)
+
+    all_texts = item_candidates + run_candidates
+    for candidate in all_texts:
+        if _text_mentions_usage_limit(candidate):
+            is_usage_limit = True
+
+    return (all_texts[0] if all_texts else None), is_usage_limit
+
+
+def extract_error_info(
+    conn: sqlite3.Connection,
+    thread_id: str,
+    run_id: str | None,
+    run_payload: dict | None = None,
+) -> tuple[str | None, bool]:
+    raw, is_usage_limit = extract_error_raw_info(conn, thread_id, run_id, run_payload)
+    if raw:
+        plain = strip_markdown_to_plain(raw) or raw
+        return truncate_text(plain, MAX_BODY_CHARS), is_usage_limit
+    return None, is_usage_limit
+
+
+def extract_user_input_raw_text(conn: sqlite3.Connection, thread_id: str, run_id: str | None) -> str | None:
+    row = None
+    if run_id:
+        row = conn.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+            "WHERE thread_id = ? AND run_id = ? AND type = 'user_input_request' "
+            "ORDER BY ordinal DESC LIMIT 1",
+            (thread_id, run_id),
+        ).fetchone()
+    if not row:
+        row = conn.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+            "WHERE thread_id = ? AND type = 'user_input_request' "
+            "ORDER BY ordinal DESC LIMIT 1",
+            (thread_id,),
+        ).fetchone()
+    if row:
+        questions = safe_json_loads(row[0]).get("questions")
+        if isinstance(questions, list) and questions and isinstance(questions[0], dict):
+            q_text = questions[0].get("question")
+            if isinstance(q_text, str) and q_text.strip():
+                return q_text
+    return None
+
+
+def extract_user_input_summary(conn: sqlite3.Connection, thread_id: str, run_id: str | None) -> str | None:
+    raw = extract_user_input_raw_text(conn, thread_id, run_id)
+    if raw:
+        plain = strip_markdown_to_plain(raw) or raw
+        return truncate_text(plain, MAX_BODY_CHARS)
+    return None
+
+
+def extract_approval_raw_text(conn: sqlite3.Connection, payload: dict) -> str | None:
+    for field in ("title", "command", "description", "reason", "detail", "message"):
+        val = payload.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    item_id = payload.get("itemId") or payload.get("turnItemId")
+    if isinstance(item_id, str) and item_id.strip():
+        row = conn.execute(
+            "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+            "WHERE turn_item_id = ? LIMIT 1",
+            (item_id.strip(),),
+        ).fetchone()
+        if row:
+            item_payload = safe_json_loads(row[0])
+            for field in ("title", "command", "input", "description", "reason", "detail"):
+                val = item_payload.get(field)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return None
+
+
+def extract_approval_summary(conn: sqlite3.Connection, payload: dict) -> str | None:
+    raw = extract_approval_raw_text(conn, payload)
+    if raw:
+        plain = strip_markdown_to_plain(raw) or raw
+        return truncate_text(plain, MAX_BODY_CHARS)
+    return None
+
+
+def join_head_and_reason(head: str, reason: str, sep: str) -> str:
+    if head and reason:
+        if head.lower() == reason.lower() or reason.lower().startswith(head.lower()):
+            combined = reason
+        elif head.lower().startswith(reason.lower()):
+            combined = head
+        else:
+            combined = f"{head}{sep}{reason}"
+        return truncate_text(combined, MAX_BODY_CHARS)
+    if head:
+        return truncate_text(head, MAX_BODY_CHARS)
+    if reason:
+        return truncate_text(reason, MAX_BODY_CHARS)
+    return ""
+
+
+def build_subtitle(
+    project_title: str,
+    thread_title: str,
+    style: str = DEFAULT_STYLE,
+) -> str:
+    resolved_style = resolve_style(style)
+    default_title = STYLE_COPY[resolved_style]["untitled_thread"]
+    clean_thread = truncate_text(thread_title or "", MAX_SUBTITLE_TITLE_CHARS) or default_title
+    clean_project = truncate_text(project_title or "", MAX_SUBTITLE_TITLE_CHARS)
+    if clean_project:
+        return f"{clean_project} · {clean_thread}"
+    return clean_thread
+
+
+def build_bark_payload(
+    cfg: dict,
+    *,
+    environment_id: str,
+    target_thread_id: str,
+    project_title: str,
+    title: str,
+    subtitle: str,
+    body: str,
+    category: str,
+    markdown: str | None = None,
+) -> dict:
+    keys: list[str] = cfg["device_keys"]
+    level = cfg["level_completed"] if category == "completed" else "timeSensitive"
+    sound = cfg["sounds"].get(category, DEFAULT_SOUNDS.get(category, "glass"))
+    clean_project = clean_opt_str(project_title)
+    payload = {
+        "title": title,
+        "subtitle": subtitle,
+        "body": body,
+        "group": f"t3c-{clean_project}" if clean_project else "t3c",
+        "level": level,
+        "sound": sound,
+        "isArchive": "1",
+        "url": build_deep_link(cfg["app_scheme"], environment_id, target_thread_id),
+    }
+    if cfg.get("markdown", True) and isinstance(markdown, str) and markdown.strip():
+        payload["markdown"] = markdown
+    if len(keys) == 1:
+        payload["device_key"] = keys[0]
+    else:
+        payload["device_keys"] = keys
+    return payload
+
+
+def _projection_runtime_request_still_pending(conn: sqlite3.Connection, request_id: str) -> bool:
+    if not _table_exists(conn, "orchestration_v2_projection_runtime_requests"):
+        return True
+    row = conn.execute(
+        "SELECT status FROM orchestration_v2_projection_runtime_requests "
+        "WHERE runtime_request_id = ? LIMIT 1",
+        (request_id,),
+    ).fetchone()
+    if row is None:
+        return True
+    return row[0] == "pending"
+
+
+def _projection_turn_item_still_waiting(
+    conn: sqlite3.Connection, item_id: str, item_type: str
+) -> bool:
+    if not _table_exists(conn, "orchestration_v2_projection_turn_items"):
+        return True
+    row = conn.execute(
+        "SELECT status, payload_json FROM orchestration_v2_projection_turn_items "
+        "WHERE turn_item_id = ? LIMIT 1",
+        (item_id,),
+    ).fetchone()
+    if row is None:
+        return True
+    if row[0] not in ("running", "pending", "waiting"):
+        return False
+    proj_payload = safe_json_loads(row[1])
+    if item_type == "secret_request":
+        sec_st = proj_payload.get("secretStatus")
+        if isinstance(sec_st, str) and sec_st.strip() and sec_st.strip() != "pending":
+            return False
+    elif item_type == "link_request":
+        lnk_st = proj_payload.get("linkStatus")
+        if isinstance(lnk_st, str) and lnk_st.strip() and lnk_st.strip() != "pending":
+            return False
+    return True
+
+
+def evaluate_completed_run(
+    conn: sqlite3.Connection,
+    cfg: dict,
+    thread_id: str,
+    run_id: str,
+    run_payload: dict,
+    dedupe: DedupeCache,
+    now_utc: datetime | None = None,
+) -> tuple[str, dict] | None:
+    if "completed" not in set(cfg["events"]):
+        return None
+    if not thread_id:
+        return None
+
+    now = now_utc or datetime.now(timezone.utc)
+    thread_row = fetch_thread_row(conn, thread_id)
+    if not is_thread_active(thread_row):
+        return None
+    assert thread_row is not None
+    t_payload = thread_row["payload"]
+
+    if thread_holds_or_invalidates_completion(conn, thread_row, run_id, run_payload) is not None:
+        return None
+
+    if run_id:
+        interrupted = conn.execute(
+            "SELECT 1 FROM orchestration_v2_projection_turn_items "
+            "WHERE thread_id = ? AND run_id = ? AND type = 'run_interrupt_request' LIMIT 1",
+            (thread_id, run_id),
+        ).fetchone()
+        if interrupted:
+            return None
+
+    if t_payload.get("settledOverride") == "settled":
+        return None
+
+    snoozed_until = parse_iso_datetime(t_payload.get("snoozedUntil"))
+    if snoozed_until is not None and snoozed_until > now:
+        return None
+
+    started_at = parse_iso_datetime(run_payload.get("startedAt"))
+    completed_at = parse_iso_datetime(run_payload.get("completedAt"))
+    duration_seconds = (
+        max(0.0, (completed_at - started_at).total_seconds())
+        if started_at is not None and completed_at is not None
+        else None
+    )
+    if (
+        cfg["min_duration_seconds"] > 0
+        and duration_seconds is not None
+        and duration_seconds < cfg["min_duration_seconds"]
+    ):
+        return None
+
+    dedupe_key = f"run:{thread_id}:{run_id}:completed"
+    if dedupe_key in dedupe:
+        return None
+
+    return dedupe_key, thread_row
+
+
+def _format_detail_pair(raw_text: str | None, fallback: str, is_redacted: bool) -> tuple[str, str | None]:
+    if is_redacted or not raw_text:
+        return fallback, None
+    plain = strip_markdown_to_plain(raw_text) or raw_text
+    body = truncate_text(plain, MAX_BODY_CHARS) or fallback
+    md = normalize_push_markdown(raw_text) or None
+    return body, md
+
+
+def build_completed_payload(
+    conn: sqlite3.Connection,
+    cfg: dict,
+    environment_id: str,
+    thread_row: dict,
+    run_id: str,
+) -> dict:
+    style = resolve_style(cfg.get("style"))
+    copy = STYLE_COPY[style]
+    is_redacted = style == "official-redacted"
+    thread_id = thread_row["thread_id"]
+    project_title = fetch_project_title(conn, thread_row.get("project_id"))
+    raw_text = None if is_redacted else extract_assistant_raw_text(conn, thread_id, run_id)
+    body, markdown = _format_detail_pair(raw_text, copy["completed_body_fallback"], is_redacted)
+    subtitle = build_subtitle(project_title, thread_row["title"], style)
+    return build_bark_payload(
+        cfg,
+        environment_id=environment_id,
+        target_thread_id=thread_id,
+        project_title=project_title,
+        title=copy["completed_title"],
+        subtitle=subtitle,
+        body=body,
+        category="completed",
+        markdown=markdown,
+    )
+
+
+def build_notification_for_event(
+    conn: sqlite3.Connection,
+    cfg: dict,
+    environment_id: str,
+    event_row: tuple[int, str, str, str, str],
+    dedupe: DedupeCache,
+    now_utc: datetime | None = None,
+) -> tuple[str, dict] | None:
+    _, stream_id, event_type, payload_json, metadata_json = event_row
+    payload = safe_json_loads(payload_json)
+    metadata = safe_json_loads(metadata_json)
+    enabled_events = set(cfg["events"])
+    now = now_utc or datetime.now(timezone.utc)
+    style = resolve_style(cfg.get("style"))
+    copy = STYLE_COPY[style]
+    is_redacted = style == "official-redacted"
+
+    if event_type == "run.updated":
+        status = payload.get("status")
+        if status not in ("completed", "failed"):
+            return None
+        if status not in enabled_events:
+            return None
+
+        thread_id = str(payload.get("threadId") or stream_id or "")
+        run_id = str(payload.get("id") or metadata.get("runId") or "")
+        if not thread_id:
+            return None
+
+        if status == "completed":
+            evaluated = evaluate_completed_run(
+                conn, cfg, thread_id, run_id, payload, dedupe, now_utc=now
+            )
+            if evaluated is None:
+                return None
+            dedupe_key, thread_row = evaluated
+            return dedupe_key, build_completed_payload(
+                conn, cfg, environment_id, thread_row, run_id
+            )
+
+        thread_row = fetch_thread_row(conn, thread_id)
+        if not is_thread_active(thread_row):
+            return None
+        assert thread_row is not None
+        t_payload = thread_row["payload"]
+
+        if not is_listed_lineage(t_payload.get("lineage")):
+            return None
+
+        if t_payload.get("settledOverride") == "settled":
+            return None
+
+        dedupe_key = f"run:{thread_id}:{run_id}:{status}"
+        if dedupe_key in dedupe:
+            return None
+
+        project_title = fetch_project_title(conn, thread_row.get("project_id"))
+        raw_error, is_usage_limit = extract_error_raw_info(conn, thread_id, run_id, payload)
+        title = copy["usage_limit_title"] if is_usage_limit else copy["failed_title"]
+        body, markdown = _format_detail_pair(raw_error, copy["failed_body_fallback"], is_redacted)
+
+        subtitle = build_subtitle(project_title, thread_row["title"], style)
+        return dedupe_key, build_bark_payload(
+            cfg,
+            environment_id=environment_id,
+            target_thread_id=thread_id,
+            project_title=project_title,
+            title=title,
+            subtitle=subtitle,
+            body=body,
+            category=status,
+            markdown=markdown,
+        )
+
+    if event_type == "runtime-request.updated":
+        if "waiting" not in enabled_events:
+            return None
+        if payload.get("status") != "pending":
+            return None
+        kind = payload.get("kind")
+        if kind == "auth_refresh":
+            return None
+
+        source_thread_id = str(stream_id or "")
+        request_id = str(payload.get("id") or "")
+        if not source_thread_id or not request_id:
+            return None
+
+        if not _projection_runtime_request_still_pending(conn, request_id):
+            return None
+
+        resolved = resolve_target_thread(conn, source_thread_id)
+        if not resolved:
+            return None
+        _, target_row = resolved
+        target_thread_id = target_row["thread_id"]
+
+        dedupe_key = f"req:{source_thread_id}:{request_id}:pending"
+        if dedupe_key in dedupe:
+            return None
+
+        project_title = fetch_project_title(conn, target_row.get("project_id"))
+        run_id = metadata.get("runId")
+
+        if kind == "user_input":
+            title = copy["input_title"]
+            raw_detail = None if is_redacted else extract_user_input_raw_text(conn, source_thread_id, run_id)
+            body, markdown = _format_detail_pair(raw_detail, copy["input_body_fallback"], is_redacted)
+        else:
+            title = copy["approval_title"]
+            raw_detail = None if is_redacted else extract_approval_raw_text(conn, payload)
+            body, markdown = _format_detail_pair(raw_detail, copy["approval_body_fallback"], is_redacted)
+
+        subtitle = build_subtitle(project_title, target_row["title"], style)
+        return dedupe_key, build_bark_payload(
+            cfg,
+            environment_id=environment_id,
+            target_thread_id=target_thread_id,
+            project_title=project_title,
+            title=title,
+            subtitle=subtitle,
+            body=body,
+            category="waiting",
+            markdown=markdown,
+        )
+
+    if event_type == "turn-item.updated":
+        if "waiting" not in enabled_events:
+            return None
+        item_type = payload.get("type")
+        if item_type not in ("secret_request", "link_request"):
+            return None
+        if payload.get("status") not in ("running", "pending", "waiting"):
+            return None
+
+        if item_type == "secret_request":
+            secret_status = payload.get("secretStatus")
+            if isinstance(secret_status, str) and secret_status.strip() and secret_status.strip() != "pending":
+                return None
+        else:
+            link_status = payload.get("linkStatus")
+            if isinstance(link_status, str) and link_status.strip() and link_status.strip() != "pending":
+                return None
+
+        source_thread_id = str(payload.get("threadId") or stream_id or "")
+        item_id = str(payload.get("id") or "")
+        if not source_thread_id or not item_id:
+            return None
+
+        if not _projection_turn_item_still_waiting(conn, item_id, item_type):
+            return None
+
+        resolved = resolve_target_thread(conn, source_thread_id)
+        if not resolved:
+            return None
+        _, target_row = resolved
+        target_thread_id = target_row["thread_id"]
+
+        dedupe_key = f"item:{source_thread_id}:{item_id}:waiting"
+        if dedupe_key in dedupe:
+            return None
+
+        project_title = fetch_project_title(conn, target_row.get("project_id"))
+
+        if item_type == "secret_request":
+            title = copy["input_title"]
+            if is_redacted:
+                body = copy["input_body_fallback"]
+                markdown = None
+            else:
+                head = clean_opt_str(strip_markdown_to_plain(str(payload.get("label") or "")))
+                reason = clean_opt_str(strip_markdown_to_plain(str(payload.get("reason") or "")))
+                detail = join_head_and_reason(head, reason, copy["sep"])
+                raw_reason = str(payload.get("reason") or "").strip()
+                raw_head = str(payload.get("label") or "").strip()
+                raw_combined = (
+                    f"{raw_head}{copy['sep']}{raw_reason}"
+                    if raw_head and raw_reason
+                    else (raw_head or raw_reason or str(payload.get("title") or payload.get("message") or "").strip())
+                )
+                if not detail:
+                    fallback_desc = clean_opt_str(
+                        strip_markdown_to_plain(str(payload.get("title") or payload.get("message") or ""))
+                    )
+                    detail = truncate_text(fallback_desc, MAX_BODY_CHARS) if fallback_desc else ""
+                body = detail or copy["input_body_fallback"]
+                markdown = normalize_push_markdown(raw_combined) or None if raw_combined else None
+        else:
+            title = copy["approval_title"]
+            if is_redacted:
+                body = copy["approval_body_fallback"]
+                markdown = None
+            else:
+                raw_head = str(
+                    payload.get("label") or payload.get("url") or payload.get("hint") or ""
+                ).strip()
+                raw_reason = str(payload.get("reason") or "").strip()
+                head = clean_opt_str(strip_markdown_to_plain(raw_head))
+                reason = clean_opt_str(strip_markdown_to_plain(raw_reason))
+                detail = join_head_and_reason(head, reason, copy["sep"])
+                raw_combined = (
+                    f"{raw_head}{copy['sep']}{raw_reason}"
+                    if raw_head and raw_reason
+                    else (raw_head or raw_reason or str(payload.get("title") or payload.get("message") or "").strip())
+                )
+                if not detail:
+                    fallback_desc = clean_opt_str(
+                        strip_markdown_to_plain(str(payload.get("title") or payload.get("message") or ""))
+                    )
+                    detail = truncate_text(fallback_desc, MAX_BODY_CHARS) if fallback_desc else ""
+                body = detail or copy["approval_body_fallback"]
+                markdown = normalize_push_markdown(raw_combined) or None if raw_combined else None
+
+        subtitle = build_subtitle(project_title, target_row["title"], style)
+        return dedupe_key, build_bark_payload(
+            cfg,
+            environment_id=environment_id,
+            target_thread_id=target_thread_id,
+            project_title=project_title,
+            title=title,
+            subtitle=subtitle,
+            body=body,
+            category="waiting",
+            markdown=markdown,
+        )
+
+    return None
+
+
+def process_pending_events(
+    t3_home: Path,
+    cfg: dict,
+    sender=send_bark_push,
+    now_utc: datetime | None = None,
+) -> int:
+    sqlite_file = db_path(t3_home)
+    if not sqlite_file.is_file():
+        return 0
+
+    conn = open_sqlite_ro(sqlite_file)
+    try:
+        last_seq, dedupe, pending_completions, initialized = load_state(t3_home, conn)
+        if initialized:
+            return 0
+
+        if not cfg["enabled"] or not cfg["device_keys"]:
+            row = conn.execute("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events").fetchone()
+            latest_seq = int(row[0]) if row and row[0] is not None else last_seq
+            if latest_seq > last_seq or pending_completions:
+                save_state(t3_home, max(last_seq, latest_seq), dedupe, {})
+            return 0
+
+        environment_id = read_environment_id(t3_home)
+        now = now_utc or datetime.now(timezone.utc)
+        confirm_delay = max(0.0, float(cfg.get("completion_confirm_seconds", DEFAULT_CONFIRM_DELAY_SECONDS)))
+        sent_count = 0
+        state_dirty = False
+
+        while True:
+            rows = conn.execute(
+                "SELECT sequence, stream_id, event_type, payload_json, metadata_json "
+                "FROM orchestration_events WHERE sequence > ? ORDER BY sequence ASC LIMIT 200",
+                (last_seq,),
+            ).fetchall()
+            if not rows:
+                break
+
+            for row in rows:
+                seq = int(row[0])
+                _, stream_id, event_type, payload_json, metadata_json = row
+                payload = safe_json_loads(payload_json)
+                metadata = safe_json_loads(metadata_json)
+
+                if event_type == "run.created" or (
+                    event_type == "run.updated" and payload.get("status") in ACTIVE_RUN_STATUSES
+                ):
+                    tid = str(payload.get("threadId") or stream_id or "")
+                    if tid and tid in pending_completions:
+                        del pending_completions[tid]
+                        state_dirty = True
+                elif event_type == "run.updated" and payload.get("status") == "completed":
+                    thread_id = str(payload.get("threadId") or stream_id or "")
+                    run_id = str(payload.get("id") or metadata.get("runId") or "")
+                    if confirm_delay > 0:
+                        evaluated = evaluate_completed_run(
+                            conn, cfg, thread_id, run_id, payload, dedupe, now_utc=now
+                        )
+                        if evaluated is not None:
+                            confirm_after = (now + timedelta(seconds=confirm_delay)).isoformat()
+                            pending_completions[thread_id] = {
+                                "run_id": run_id,
+                                "run_payload": payload,
+                                "confirm_after": confirm_after,
+                            }
+                            state_dirty = True
+                        elif (
+                            thread_id in pending_completions
+                            and pending_completions[thread_id].get("run_id") == run_id
+                        ):
+                            del pending_completions[thread_id]
+                            state_dirty = True
+                    else:
+                        if (
+                            thread_id in pending_completions
+                            and pending_completions[thread_id].get("run_id") == run_id
+                        ):
+                            del pending_completions[thread_id]
+                            state_dirty = True
+                        notification = build_notification_for_event(
+                            conn, cfg, environment_id, row, dedupe, now_utc=now
+                        )
+                        if notification is not None:
+                            dedupe_key, push_payload = notification
+                            try:
+                                sender(cfg["server_url"], push_payload)
+                                sent_count += 1
+                            except Exception as exc:
+                                print(
+                                    f"[t3-bark-pusher] push failed at seq={seq} ({type(exc).__name__}): {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            dedupe.add(dedupe_key)
+                else:
+                    notification = build_notification_for_event(
+                        conn, cfg, environment_id, row, dedupe, now_utc=now
+                    )
+                    if notification is not None:
+                        dedupe_key, push_payload = notification
+                        try:
+                            sender(cfg["server_url"], push_payload)
+                            sent_count += 1
+                        except Exception as exc:
+                            print(
+                                f"[t3-bark-pusher] push failed at seq={seq} ({type(exc).__name__}): {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        dedupe.add(dedupe_key)
+
+                last_seq = seq
+                state_dirty = True
+
+            save_state(t3_home, last_seq, dedupe, pending_completions)
+            state_dirty = False
+            if len(rows) < 200:
+                break
+
+        # Gate 5: Re-evaluate matured completion debounce entries
+        due_thread_ids: list[str] = []
+        for tid, entry in list(pending_completions.items()):
+            confirm_dt = parse_iso_datetime(entry.get("confirm_after"))
+            if confirm_dt is None or confirm_dt <= now:
+                due_thread_ids.append(tid)
+
+        for tid in due_thread_ids:
+            entry = pending_completions.pop(tid, None)
+            state_dirty = True
+            if not entry:
+                continue
+            run_id = str(entry.get("run_id") or "")
+            run_payload = entry.get("run_payload") if isinstance(entry.get("run_payload"), dict) else {}
+            evaluated = evaluate_completed_run(
+                conn, cfg, tid, run_id, run_payload, dedupe, now_utc=now
+            )
+            if evaluated is not None:
+                dedupe_key, thread_row = evaluated
+                push_payload = build_completed_payload(
+                    conn, cfg, environment_id, thread_row, run_id
+                )
+                try:
+                    sender(cfg["server_url"], push_payload)
+                    sent_count += 1
+                except Exception as exc:
+                    print(
+                        f"[t3-bark-pusher] confirmed push failed for thread={tid} ({type(exc).__name__}): {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                dedupe.add(dedupe_key)
+
+        if state_dirty:
+            save_state(t3_home, last_seq, dedupe, pending_completions)
+
+        return sent_count
+    finally:
+        conn.close()
+
+
+def db_fingerprint(t3_home: Path) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    main_file = db_path(t3_home)
+    wal_file = Path(str(main_file) + "-wal")
+    res = []
+    for f in (main_file, wal_file):
+        try:
+            st = f.stat()
+            res.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            res.append(None)
+    return res[0], res[1]
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    t3_home: Path = args.t3_home
+    p_dir = pusher_dir(t3_home)
+    p_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    p_dir.chmod(0o700)
+
+    lock_file = lock_path(t3_home).open("a", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("[t3-bark-pusher] another instance is already running", file=sys.stderr)
+        return 1
+
+    running = True
+
+    def handle_signal(_signum: int, _frame: object) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    cfg_file = config_path(t3_home)
+    cfg_mtime: int | None = None
+    cfg = resolve_config(t3_home)
+    last_fp: tuple | None = None
+    last_scan = 0.0
+
+    # Align initial watermark on startup if state.json does not exist yet
+    try:
+        process_pending_events(t3_home, cfg)
+    except Exception as exc:
+        print(f"[t3-bark-pusher] initial poll error: {exc}", file=sys.stderr, flush=True)
+
+    print(
+        f"[t3-bark-pusher] started t3_home={t3_home} server={cfg['server_url']} "
+        f"keys={len(cfg['device_keys'])} scheme={cfg['app_scheme']} style={cfg['style']} "
+        f"confirm_delay={cfg['completion_confirm_seconds']}s markdown={cfg['markdown']}",
+        flush=True,
+    )
+
+    while running:
+        try:
+            try:
+                cur_cfg_mtime = cfg_file.stat().st_mtime_ns
+            except OSError:
+                cur_cfg_mtime = None
+            if cur_cfg_mtime != cfg_mtime:
+                cfg_mtime = cur_cfg_mtime
+                cfg = resolve_config(t3_home)
+                print(
+                    f"[t3-bark-pusher] config loaded enabled={cfg['enabled']} "
+                    f"server={cfg['server_url']} keys={len(cfg['device_keys'])} "
+                    f"scheme={cfg['app_scheme']} style={cfg['style']} "
+                    f"confirm_delay={cfg['completion_confirm_seconds']}s markdown={cfg['markdown']}",
+                    flush=True,
+                )
+
+            cur_fp = db_fingerprint(t3_home)
+            now_mono = time.monotonic()
+            has_pending = bool(load_json_dict(state_path(t3_home)).get("pending_completions"))
+            if cur_fp != last_fp or has_pending or (now_mono - last_scan) >= FALLBACK_SCAN_SECONDS:
+                last_fp = cur_fp
+                last_scan = now_mono
+                process_pending_events(t3_home, cfg)
+        except Exception as exc:
+            print(f"[t3-bark-pusher] poll error ({type(exc).__name__}): {exc}", file=sys.stderr, flush=True)
+
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+    print("[t3-bark-pusher] stopped cleanly", flush=True)
+    return 0
+
+
+def cmd_configure(args: argparse.Namespace) -> int:
+    t3_home: Path = args.t3_home
+    c_path = config_path(t3_home)
+    existing = load_json_dict(c_path)
+
+    if args.server_url is not None:
+        existing["server_url"] = args.server_url.strip().rstrip("/")
+    elif "server_url" not in existing:
+        existing["server_url"] = os.environ.get("T3_BARK_SERVER_URL") or default_server_url()
+
+    if args.device_key is not None:
+        keys = parse_device_keys(args.device_key)
+        existing["device_keys"] = keys
+        existing.pop("device_key", None)
+
+    if args.scheme is not None:
+        existing["app_scheme"] = args.scheme.strip() or "t3code"
+    elif "app_scheme" not in existing:
+        existing["app_scheme"] = os.environ.get("T3_BARK_APP_SCHEME") or "t3code"
+
+    if args.style is not None:
+        existing["style"] = resolve_style(args.style)
+    elif "style" not in existing:
+        existing["style"] = resolve_style(os.environ.get("T3_BARK_STYLE"))
+
+    if args.min_duration is not None:
+        existing["min_duration_seconds"] = max(0.0, float(args.min_duration))
+    elif "min_duration_seconds" not in existing:
+        existing["min_duration_seconds"] = 0
+
+    if args.confirm_delay is not None:
+        existing["completion_confirm_seconds"] = max(0.0, float(args.confirm_delay))
+    elif "completion_confirm_seconds" not in existing:
+        existing["completion_confirm_seconds"] = DEFAULT_CONFIRM_DELAY_SECONDS
+
+    if args.enabled is not None:
+        existing["enabled"] = parse_bool(args.enabled, default=True)
+    elif "enabled" not in existing:
+        existing["enabled"] = True
+
+    if args.markdown is not None:
+        existing["markdown"] = parse_bool(args.markdown, default=True)
+    elif "markdown" not in existing:
+        existing["markdown"] = True
+
+    if "events" not in existing:
+        existing["events"] = list(DEFAULT_EVENTS)
+
+    write_private(c_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
+    p_dir = pusher_dir(t3_home)
+    p_dir.chmod(0o700)
+
+    resolved = resolve_config(t3_home)
+    masked = [mask_key(k) for k in resolved["device_keys"]]
+    print(
+        json.dumps(
+            {
+                "config_path": str(c_path),
+                "enabled": resolved["enabled"],
+                "server_url": resolved["server_url"],
+                "device_keys": masked,
+                "app_scheme": resolved["app_scheme"],
+                "style": resolved["style"],
+                "min_duration_seconds": resolved["min_duration_seconds"],
+                "completion_confirm_seconds": resolved["completion_confirm_seconds"],
+                "markdown": resolved["markdown"],
+                "events": resolved["events"],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def is_daemon_locked(t3_home: Path) -> bool:
+    l_path = lock_path(t3_home)
+    if not l_path.exists():
+        return False
+    with l_path.open("a", encoding="utf-8") as lock_file:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    t3_home: Path = args.t3_home
+    cfg = resolve_config(t3_home)
+    env_id = read_environment_id(t3_home)
+    s_data = load_json_dict(state_path(t3_home))
+    sqlite_file = db_path(t3_home)
+    db_max_seq = None
+    if sqlite_file.is_file():
+        conn = open_sqlite_ro(sqlite_file)
+        try:
+            row = conn.execute("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events").fetchone()
+            db_max_seq = int(row[0]) if row and row[0] is not None else 0
+        finally:
+            conn.close()
+
+    pending_map = normalize_pending_completions(s_data.get("pending_completions"))
+    out = {
+        "t3_home": str(t3_home),
+        "daemon_running": is_daemon_locked(t3_home),
+        "environment_id": env_id or None,
+        "config_exists": config_path(t3_home).is_file(),
+        "enabled": cfg["enabled"],
+        "server_url": cfg["server_url"],
+        "device_keys": [mask_key(k) for k in cfg["device_keys"]],
+        "app_scheme": cfg["app_scheme"],
+        "style": cfg["style"],
+        "min_duration_seconds": cfg["min_duration_seconds"],
+        "completion_confirm_seconds": cfg["completion_confirm_seconds"],
+        "markdown": cfg["markdown"],
+        "pending_completions": len(pending_map),
+        "events": cfg["events"],
+        "last_sequence": s_data.get("last_sequence"),
+        "db_max_sequence": db_max_seq,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def find_latest_thread(t3_home: Path) -> tuple[str | None, str, str]:
+    sqlite_file = db_path(t3_home)
+    if not sqlite_file.is_file():
+        return None, "", ""
+    conn = open_sqlite_ro(sqlite_file)
+    try:
+        rows = conn.execute(
+            "SELECT thread_id, project_id, title, payload_json "
+            "FROM orchestration_v2_projection_threads "
+            "WHERE archived_at IS NULL AND deleted_at IS NULL "
+            "ORDER BY updated_at DESC LIMIT 20"
+        ).fetchall()
+        for tid, pid, title, payload_json in rows:
+            payload = safe_json_loads(payload_json)
+            if not is_listed_lineage(payload.get("lineage")):
+                continue
+            project_title = fetch_project_title(conn, pid)
+            raw_title = title if title is not None else payload.get("title")
+            clean_title = str(raw_title).strip() if isinstance(raw_title, str) else ""
+            return str(tid), clean_title, project_title
+    finally:
+        conn.close()
+    return None, "", ""
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    t3_home: Path = args.t3_home
+    cfg = resolve_config(t3_home)
+    if not cfg["device_keys"]:
+        print(
+            "未配置 Bark device_key。请先执行：\n"
+            "  t3-bark-pusher configure --server-url http://<host>:8980 --device-key \"<KEY>\" --scheme t3code",
+            file=sys.stderr,
+        )
+        return 1
+
+    env_id = read_environment_id(t3_home)
+    style = resolve_style(cfg.get("style"))
+    copy = STYLE_COPY[style]
+    thread_id = args.thread_id
+    thread_title = copy["test_thread_fallback"]
+    project_title = ""
+
+    if thread_id:
+        sqlite_file = db_path(t3_home)
+        if sqlite_file.is_file():
+            conn = open_sqlite_ro(sqlite_file)
+            try:
+                t_row = fetch_thread_row(conn, thread_id)
+                if t_row:
+                    thread_title = t_row["title"]
+                    project_title = fetch_project_title(conn, t_row.get("project_id"))
+            finally:
+                conn.close()
+    else:
+        found_tid, found_title, found_proj = find_latest_thread(t3_home)
+        if found_tid:
+            thread_id = found_tid
+            thread_title = found_title
+            project_title = found_proj
+
+    deep_link = build_deep_link(cfg["app_scheme"], env_id, thread_id)
+    payload = build_bark_payload(
+        cfg,
+        environment_id=env_id,
+        target_thread_id=thread_id or "",
+        project_title=project_title,
+        title=copy["test_title"],
+        subtitle=build_subtitle(project_title, thread_title, style),
+        body=copy["test_body"],
+        category="completed",
+        markdown=None if style == "official-redacted" else copy["test_markdown"],
+    )
+    payload["url"] = deep_link
+
+    resp = send_bark_push(cfg["server_url"], payload)
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "server_url": cfg["server_url"],
+                "style": style,
+                "markdown": "markdown" in payload,
+                "deep_link": deep_link,
+                "response": resp,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="t3-bark-pusher", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="运行后台推送守护进程")
+    p_run.add_argument("--t3-home", type=Path, default=DEFAULT_T3_HOME)
+    p_run.set_defaults(func=cmd_run)
+
+    p_cfg = sub.add_parser("configure", help="配置 Bark 服务端、Device Key 与 URL Scheme")
+    p_cfg.add_argument("--t3-home", type=Path, default=DEFAULT_T3_HOME)
+    p_cfg.add_argument("--server-url", type=str, default=None)
+    p_cfg.add_argument("--device-key", type=str, default=None)
+    p_cfg.add_argument("--scheme", type=str, default=None)
+    p_cfg.add_argument("--style", type=str, choices=VALID_STYLES, default=None)
+    p_cfg.add_argument("--min-duration", type=float, default=None)
+    p_cfg.add_argument("--confirm-delay", type=float, default=None)
+    p_cfg.add_argument("--markdown", type=str, default=None)
+    p_cfg.add_argument("--enabled", type=str, default=None)
+    p_cfg.set_defaults(func=cmd_configure)
+
+    p_st = sub.add_parser("status", help="查看守护进程与当前配置/游标状态")
+    p_st.add_argument("--t3-home", type=Path, default=DEFAULT_T3_HOME)
+    p_st.set_defaults(func=cmd_status)
+
+    p_test = sub.add_parser("test", help="发送一条测试推送验证连通性与深链跳转")
+    p_test.add_argument("--t3-home", type=Path, default=DEFAULT_T3_HOME)
+    p_test.add_argument("--thread-id", type=str, default=None)
+    p_test.set_defaults(func=cmd_test)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

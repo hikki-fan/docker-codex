@@ -252,6 +252,48 @@ PY
       echo $! >"${T3_PID}"
       chmod 600 "${T3_PID}"
     fi
+    if [ -f "${script_dir}/t3-bark-pusher" ]; then
+      mkdir -p /opt/codex/bin
+      install -m 755 "${script_dir}/t3-bark-pusher" /opt/codex/bin/t3-bark-pusher
+    fi
+    T3_BARK_PID="${T3_HOME}/t3-bark.pid"
+    T3_BARK_SUPERVISOR_PID="${T3_HOME}/t3-bark-supervisor.pid"
+    T3_BARK_LOG="${T3_HOME}/t3-bark.log"
+    if [ "${T3_BARK_ENABLED:-true}" = "false" ]; then
+      for pid_file in "${T3_BARK_SUPERVISOR_PID}" "${T3_BARK_PID}"; do
+        if [ -f "${pid_file}" ]; then
+          bark_pid=$(cat "${pid_file}" 2>/dev/null || true)
+          if pid_is_expected "${bark_pid}" "t3-bark-pusher"; then
+            kill -TERM "${bark_pid}" 2>/dev/null || true
+          fi
+          rm -f "${pid_file}"
+        fi
+      done
+    elif [ -x /opt/codex/bin/t3-bark-pusher ]; then
+      if [ ! -f "${T3_BARK_SUPERVISOR_PID}" ] || \
+         ! pid_is_expected "$(cat "${T3_BARK_SUPERVISOR_PID}" 2>/dev/null || true)" "t3-bark-pusher"; then
+        rm -f "${T3_BARK_SUPERVISOR_PID}" "${T3_BARK_PID}"
+        touch "${T3_BARK_LOG}" && chmod 600 "${T3_BARK_LOG}"
+        setsid bash -c '
+          t3_home="$1"
+          bark_log="$2"
+          bark_pid_file="$3"
+          child_pid=""
+          trap '\''[ -n "${child_pid}" ] && kill -TERM "${child_pid}" 2>/dev/null || true; exit 0'\'' TERM INT
+          while true; do
+            /opt/codex/bin/t3-bark-pusher run --t3-home "${t3_home}" </dev/null >>"${bark_log}" 2>&1 &
+            child_pid=$!
+            printf "%s\n" "${child_pid}" >"${bark_pid_file}" 2>/dev/null || true
+            chmod 600 "${bark_pid_file}" 2>/dev/null || true
+            wait "${child_pid}" || true
+            child_pid=""
+            sleep 2
+          done
+        ' _ "${T3_HOME}" "${T3_BARK_LOG}" "${T3_BARK_PID}" </dev/null >/dev/null 2>&1 &
+        echo $! >"${T3_BARK_SUPERVISOR_PID}"
+        chmod 600 "${T3_BARK_SUPERVISOR_PID}"
+      fi
+    fi
   ) || echo "T3 Code startup failed; existing Codex services remain available" >&2
 fi
 

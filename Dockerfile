@@ -4,9 +4,6 @@ FROM node:24-bookworm-slim
 ARG CODEX_VERSION
 ARG DSH_VERSION=0.2.2-rc.1
 ARG AGY_VERSION=latest
-ARG HTTP_PROXY
-ARG HTTPS_PROXY
-ARG NO_PROXY
 
 ENV TZ=Asia/Shanghai
 ENV HOME=/home/codex
@@ -48,9 +45,6 @@ RUN mkdir -p /home/codex /workspace
 
 RUN --mount=type=cache,id=codex-dev-npm,target=/var/cache/codex-npm,sharing=locked \
     npm_config_cache=/var/cache/codex-npm \
-    npm_config_proxy="${HTTP_PROXY}" \
-    npm_config_https_proxy="${HTTPS_PROXY}" \
-    npm_config_noproxy="${NO_PROXY}" \
     npm_config_fetch_timeout=60000 \
     npm_config_fetch_retries=2 \
     npm install -g @openai/codex@${CODEX_VERSION} ws @deepseek-ai/dsh@${DSH_VERSION} && \
@@ -58,6 +52,17 @@ RUN --mount=type=cache,id=codex-dev-npm,target=/var/cache/codex-npm,sharing=lock
 
 COPY docker/install-web-tools /tmp/install-web-tools
 RUN bash /tmp/install-web-tools && rm /tmp/install-web-tools
+
+# Pin the public xAI artifact to the version used in the persistent install.
+RUN set -eu; \
+    tmp="$(mktemp)"; \
+    trap 'rm -f "$tmp"' EXIT; \
+    curl -fsSL --retry 3 --max-time 240 \
+      https://storage.googleapis.com/grok-build-public-artifacts/cli/grok-1.0.100-linux-x86_64 \
+      -o "$tmp"; \
+    printf '%s  %s\n' 0d124621fd4e6fa9267fb9983779c037d9df0a4b47b0acc23724c9cae5924cba "$tmp" | sha256sum -c -; \
+    install -D -m 755 "$tmp" /opt/grok/bin/grok; \
+    /opt/grok/bin/grok --version
 
 # Keep the wrapper entry point outside npm's global bin directory so
 # an in-container npm upgrade cannot overwrite it. Retain codex-real for
@@ -68,12 +73,14 @@ COPY docker/codex-terminal-guard.py /opt/codex/bin/codex-terminal-guard.py
 COPY docker/codex-terminal-idle.cjs /opt/codex/bin/codex-terminal-idle.cjs
 COPY docker/codex-terminal-proxy.cjs /opt/codex/bin/codex-terminal-proxy.cjs
 COPY docker/agy-wrapper /opt/codex/bin/agy
+COPY docker/grok-wrapper /opt/codex/bin/grok
 COPY docker/magpie-wrapper /opt/codex/bin/magpie
 COPY docker/codex-tools /usr/local/bin/codex-tools
 COPY docker/codex-magpie /usr/local/bin/codex-magpie
 COPY docker/codex-agent-console docker/magpie-agent-console-bridge.cjs /usr/local/bin/
 COPY docker/t3-magpie-quota docker/t3-magpie-quota-setup.py /opt/codex/bin/
 COPY docker/t3-agy-bridge /opt/codex/bin/t3-agy-bridge
+COPY docker/t3-bark-pusher /opt/codex/bin/t3-bark-pusher
 COPY docker/codex-dsh-web /usr/local/bin/codex-dsh-web
 COPY docker/codex-path.sh /etc/profile.d/codex-path.sh
 RUN chmod +x /opt/codex/bin/* /usr/local/bin/codex-real /usr/local/bin/codex-tools /usr/local/bin/codex-magpie /usr/local/bin/codex-agent-console /usr/local/bin/magpie-agent-console-bridge.cjs /usr/local/bin/codex-dsh-web && \
