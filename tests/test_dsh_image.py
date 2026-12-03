@@ -12,13 +12,17 @@ README = (ROOT / "README.md").read_text(encoding="utf-8")
 
 class DshImageTests(unittest.TestCase):
     def test_uses_node_24_for_dsh_engine_compatibility(self):
-        self.assertRegex(DOCKERFILE, r"(?m)^FROM node:24-bookworm$")
+        self.assertRegex(DOCKERFILE, r"(?m)^FROM node:24-bookworm-slim$")
         self.assertIn("requires Node.js 24", README)
 
     def test_installs_pinned_dsh_in_existing_global_npm_layer(self):
         self.assertRegex(DOCKERFILE, r"(?m)^ARG DSH_VERSION=0\.2\.2-rc\.1$")
-        npm_install = re.search(r"(?ms)^RUN npm_config_proxy=.*?^\s*npm install -g .*?(?=\n\S|\Z)", DOCKERFILE)
+        npm_install = re.search(r"(?ms)^RUN --mount=type=cache,.*?^\s*npm install -g .*?(?=\n\S|\Z)", DOCKERFILE)
         self.assertIsNotNone(npm_install)
+        cache_layer = npm_install.group(0)
+        mount = re.search(r"target=([^,\s]+)", cache_layer)
+        self.assertIsNotNone(mount)
+        self.assertIn(f"npm_config_cache={mount.group(1)} ", cache_layer)
         self.assertIn("@deepseek-ai/dsh@${DSH_VERSION}", npm_install.group(0))
         self.assertIn("dsh --version", npm_install.group(0))
 

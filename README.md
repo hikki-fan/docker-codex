@@ -2,7 +2,7 @@
 
 Build a personal Docker image for the OpenAI Codex CLI and Codex Relay, then publish it to Docker Hub.
 
-The image installs `@openai/codex`, DeepSeek Harness (`dsh`, pinned to `0.2.2-rc.1`), Google Antigravity CLI (`agy`), GitHub CLI (`gh`), Vicoa CLI (`vicoa`, pinned to 1.9.10), and common terminal tools. GitHub Actions checks upstream versions on manual runs and relevant pushes to `main`, then rebuilds when an upstream version or image source changes. Run `vicoa` in an interactive terminal to complete its own setup; installing it does not configure account access.
+The image installs `@openai/codex`, DeepSeek Harness (`dsh`, pinned to `0.2.2-rc.1`), Google Antigravity CLI (`agy`), GitHub CLI (`gh`), and common terminal tools. GitHub Actions checks upstream versions on manual runs and relevant pushes to `main`, then rebuilds when an upstream version or image source changes.
 
 It also includes common terminal tools and `bubblewrap` for sandbox support. The compose file grants the container the extra sandbox permissions bubblewrap needs inside Docker.
 

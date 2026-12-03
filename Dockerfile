@@ -1,9 +1,9 @@
-FROM node:24-bookworm
+# syntax=docker/dockerfile:1
+FROM node:24-bookworm-slim
 
 ARG CODEX_VERSION
 ARG DSH_VERSION=0.2.2-rc.1
 ARG AGY_VERSION=latest
-ARG VICOA_VERSION=1.9.10
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY
@@ -14,8 +14,8 @@ ENV CODEX_VERSION=${CODEX_VERSION}
 ENV CODEX_BIN=/usr/local/bin/codex-real
 ENV PATH="/opt/codex/bin:/usr/local/bin:/home/codex/.local/bin:${PATH}"
 
-RUN apt update && \
-    apt install -y \
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
       git \
       gh \
       curl \
@@ -37,13 +37,18 @@ RUN apt update && \
       procps \
       lsof \
       file \
+      tar \
+      gzip \
+      xz-utils \
       zip \
       unzip \
       && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /home/codex /workspace
 
-RUN npm_config_proxy="${HTTP_PROXY}" \
+RUN --mount=type=cache,id=codex-dev-npm,target=/var/cache/codex-npm,sharing=locked \
+    npm_config_cache=/var/cache/codex-npm \
+    npm_config_proxy="${HTTP_PROXY}" \
     npm_config_https_proxy="${HTTPS_PROXY}" \
     npm_config_noproxy="${NO_PROXY}" \
     npm_config_fetch_timeout=60000 \
@@ -95,8 +100,6 @@ RUN chmod +x \
       /usr/local/bin/codex-supervisor-turn-monitor.mjs \
       /usr/local/bin/codex-warmup-scheduler && \
     chmod 0644 /usr/local/share/codex-supervisor/config.toml
-
-RUN npm install -g @vicoa/cli@${VICOA_VERSION} && vicoa --version
 
 WORKDIR /workspace
 
