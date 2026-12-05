@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "repository": "https://github.com/hikki-fan/t3code-patches",
+  "commit": "daafe10fa2fd26a10fad9ee7082c94fd3bf78cdb",
+  "branch": "main",
+  "upstreamSync": {
+    "repository": "https://github.com/hikki-fan/t3code",
+    "branch": "ios17-compat",
+    "baselineCommit": "21213322cbd816880a0cbe87b03de19488f362d3",
+    "commit": "f0058f728abc049f3640dd7493afd2a023787df3"
+  },
+  "legacy": {
+    "0.1.11-magpie-thread-quota": {
+      "path": "legacy/0.1.11/magpie-thread-quota.patch",
+      "formerLocalPath": "patches/t3-v0.1.11-magpie-thread-quota.patch",
+      "sha256": "3131875a10fea0e37e408a9e89d885095d67a444dbc28bdfcd4215754aa3b635",
+      "status": "archived-in-patches-repo"
+    }
+  },
+  "series": {
+    "ios17-compat": [
+      {
+        "path": "series/ios17-compat/010-shared-and-runtime.patch",
+        "sha256": "a9f7ec72737554b29e42f28b56df2bcd69fc6c60a3830611d2186ee2b54aa86b"
+      },
+      {
+        "path": "series/ios17-compat/020-web.patch",
+        "sha256": "8b93a386220814952e3e7565ff5288f327041ebe85302b55e0befb0edf2738ae"
+      },
+      {
+        "path": "series/ios17-compat/030-mobile.patch",
+        "sha256": "f522b96ed9c49b32b8f986a1cd3a1d95246c47851240682d0eca6ad0c0c75e87"
+      }
+    ],
+    "0.1.11-magpie-composer": [
+      {
+        "path": "series/0.1.11-magpie-composer/010-shared-and-runtime.patch",
+        "sha256": "72fc03f63c1b4c7929764f6a7cf0615e6562669d6e5109c7b88487a3899e2975"
+      },
+      {
+        "path": "series/0.1.11-magpie-composer/020-web.patch",
+        "sha256": "5dcc5cd373b1e6df4a17c3d755775c8da742a53e0bd01c0d37005fe973809d16"
+      },
+      {
+        "path": "series/0.1.11-magpie-composer/030-mobile.patch",
+        "sha256": "1ebae26774f6b08f6e0652e30410c00b57b804770811f782bd4b24eecb5fc8dc"
+      }
+    ]
+  }
+}

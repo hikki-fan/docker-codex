@@ -1,8 +1,10 @@
 """Unit tests for the read-only T3 Code -> Bark push sidecar."""
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
@@ -15,7 +17,9 @@ from unittest.mock import patch
 
 
 PUSHER_PATH = Path(__file__).resolve().parents[1] / "docker" / "t3-bark-pusher"
-pusher = SourceFileLoader("t3_bark_pusher", str(PUSHER_PATH)).load_module()
+_loader = SourceFileLoader("t3_bark_pusher", str(PUSHER_PATH))
+pusher = module_from_spec(spec_from_loader(_loader.name, _loader))
+_loader.exec_module(pusher)
 
 ENV_ID = "abc95355-f4c5-4db3-b338-9c213c49bd00"
 PROJECT_ID = "proj-autofilm"
@@ -160,7 +164,7 @@ def add_event(
     return int(cur.lastrowid)
 
 
-class T3BarkPusherTests(unittest.TestCase):
+class BarkPusherTestCase(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -188,6 +192,7 @@ class T3BarkPusherTests(unittest.TestCase):
         cfg.update(overrides)
         return cfg
 
+class T3BarkPusherTests(BarkPusherTestCase):
     def test_first_boot_watermark_alignment_and_unconfigured_key_advance(self):
         tid = "thread-old"
         add_thread(self.conn, tid, "历史会话")
@@ -1034,3 +1039,375 @@ class T3BarkPusherTests(unittest.TestCase):
         self.assertNotIn("markdown", plain_payload)
         self.assertNotIn("**", plain_payload["body"])
         self.assertNotIn("file://", plain_payload["body"])
+
+
+# Synchronized with t3code-patches/fixtures/provider-failure-cases.json.
+# Keep this copy so the docker-codex checkout can run its tests independently.
+_PROVIDER_FAILURE_JSON = r'''{
+  "version": 1,
+  "defaults": {
+    "threadId": "fixture-thread",
+    "runId": "fixture-run",
+    "rootNodeId": "fixture-root",
+    "providerInstanceId": "fixture-agy",
+    "provider": "antigravity",
+    "model": "gemini-fixture",
+    "completedAt": "2026-12-05T03:42:20.376Z",
+    "assistantText": "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 74h34m45s.\n",
+    "errorMessage": "Antigravity stopped this turn because of an error.",
+    "failure": { "class": "provider_error" },
+    "assistant": { "nodeId": "fixture-provider-node", "providerTurnId": "fixture-turn", "providerThreadId": "fixture-provider-thread", "parentItemId": null, "ordinal": 5, "status": "completed" },
+    "error": { "nodeId": "fixture-root", "providerTurnId": "fixture-turn", "providerThreadId": "fixture-provider-thread", "ordinal": 8, "status": "failed" }
+  },
+  "cases": [
+    { "id": "autofilm-run-187-sanitized", "expected": { "kind": "individual_quota", "scope": "instance", "durationMs": 268485000, "resetAtMs": 1796710625376 } },
+    { "id": "previous-run", "assistant": { "runId": "fixture-previous-run" }, "expected": { "kind": "provider_error" } },
+    { "id": "different-thread", "assistant": { "threadId": "fixture-other-thread" }, "expected": { "kind": "provider_error" } },
+    { "id": "ordinary-answer", "assistantText": "The logs once said \"Individual quota reached. Resets in 74h34m45s.\" Here is an explanation.", "expected": { "kind": "provider_error" } },
+    { "id": "quoted-code", "assistantText": "```\nIndividual quota reached. Resets in 74h34m45s.\n```", "expected": { "kind": "provider_error" } },
+    { "id": "nested-assistant", "assistant": { "parentItemId": "fixture-subagent" }, "expected": { "kind": "provider_error" } },
+    { "id": "unfinished-assistant", "assistant": { "status": "running" }, "expected": { "kind": "provider_error" } },
+    { "id": "conflicting-provider-turn", "assistant": { "providerTurnId": "fixture-other-turn" }, "expected": { "kind": "provider_error" } },
+    { "id": "conflicting-provider-thread", "assistant": { "providerThreadId": "fixture-other-provider-thread" }, "expected": { "kind": "provider_error" } },
+    { "id": "assistant-on-root-node", "assistant": { "nodeId": "fixture-root" }, "expected": { "kind": "provider_error" } },
+    { "id": "assistant-after-error", "assistant": { "ordinal": 9 }, "expected": { "kind": "provider_error" } },
+    { "id": "intervening-error", "interveningError": { "ordinal": 6 }, "expected": { "kind": "provider_error" } },
+    { "id": "out-of-order", "arrival": "error-first", "expectedBeforeAssistant": { "kind": "provider_error" }, "expected": { "kind": "individual_quota", "scope": "instance", "durationMs": 268485000, "resetAtMs": 1796710625376 } },
+    { "id": "no-completion-time", "completedAt": null, "expected": { "kind": "individual_quota", "scope": "instance", "durationMs": 268485000, "resetAtMs": null } },
+    { "id": "zero-duration", "assistantText": "⚠️ Individual quota reached. Resets in 0s。", "expected": { "kind": "individual_quota", "scope": "instance", "durationMs": 0, "resetAtMs": 1796442140376 } },
+    { "id": "negative-duration", "assistantText": "Individual quota reached. Resets in -1s.", "expected": { "kind": "provider_error" } },
+    { "id": "overflow-duration", "assistantText": "Individual quota reached. Resets in 8761h.", "expected": { "kind": "provider_error" } },
+    { "id": "invalid-duration", "assistantText": "Individual quota reached. Resets in 2s later.", "expected": { "kind": "provider_error" } },
+    { "id": "failure-reset-priority", "failure": { "class": "usage_limit", "resetAt": "2026-12-05T04:00:00Z" }, "expected": { "kind": "usage_limit", "serverClass": "usage_limit", "resetAtMs": 1796443200000 } },
+    { "id": "legacy-usage-limit", "failure": { "kind": "usage_limit" }, "expected": { "kind": "usage_limit" } },
+    { "id": "third-party-quota", "model": "third-party-fixture", "unaffectedModel": "gemini-fixture", "failure": { "class": "provider_error", "code": "THIRD_PARTY_QUOTA" }, "expected": { "kind": "third_party_quota", "scope": "model", "resetAtMs": null } },
+    { "id": "resource-exhausted", "failure": { "class": "provider_error", "code": "RESOURCE_EXHAUSTED" }, "expected": { "kind": "rate_limited", "resetAtMs": null } },
+    { "id": "http-429", "errorMessage": "HTTP 429 Too Many Requests", "expected": { "kind": "rate_limited", "resetAtMs": null } },
+    { "id": "standalone-http-429", "assistantText": "⚠ HTTP 429 Too Many Requests. Resets in 42s.", "expected": { "kind": "rate_limited", "scope": "model", "durationMs": 42000, "resetAtMs": 1796442182376 } },
+    { "id": "chatgpt-sharing-code", "failure": { "class": "provider_error", "code": "subscription_sharing_usage_limit_exceeded" }, "expected": { "kind": "usage_limit", "serverClass": "provider_error" } },
+    { "id": "bare-429", "assistantText": null, "errorMessage": "Job 429 reported an ordinary error", "expected": { "kind": "provider_error" } },
+    { "id": "auth-expired", "failure": { "class": "auth_expired", "resetAt": "2026-12-05T04:00:00Z" }, "expected": { "kind": "auth_expired", "resetAtMs": null } },
+    { "id": "validation-required", "failure": { "class": "provider_error", "code": "VALIDATION_REQUIRED", "resetAt": "2026-12-05T04:00:00Z" }, "expected": { "kind": "validation_required", "resetAtMs": null } }
+  ],
+  "durations": [
+    { "raw": "74h34m45s", "expectedMs": 268485000 },
+    { "raw": "1.5h", "expectedMs": 5400000 },
+    { "raw": ".5s", "expectedMs": 500 },
+    { "raw": "1.s", "expectedMs": 1000 },
+    { "raw": "1m2ms3us4µs5μs6ns", "expectedMs": 60003 },
+    { "raw": "500us500µs", "expectedMs": 1 },
+    { "raw": "0.7ms0.3ms", "expectedMs": 1 },
+    { "raw": "1ns", "expectedMs": 1 },
+    { "raw": "0s", "expectedMs": 0 },
+    { "raw": "8760h", "expectedMs": 31536000000 },
+    { "raw": "8760h1ns", "expectedMs": null },
+    { "raw": "-1s", "expectedMs": null },
+    { "raw": "", "expectedMs": null },
+    { "raw": "42", "expectedMs": null },
+    { "raw": ".s", "expectedMs": null },
+    { "raw": "1hX", "expectedMs": null },
+    { "raw": "NaNs", "expectedMs": null },
+    { "raw": "Infinityh", "expectedMs": null }
+  ]
+}
+'''
+
+
+def failure_vectors():
+    fixture_path = PUSHER_PATH.parents[2] / "t3code-patches" / "fixtures" / "provider-failure-cases.json"
+    local = json.loads(_PROVIDER_FAILURE_JSON)
+    if fixture_path.is_file():
+        shared = json.loads(fixture_path.read_text(encoding="utf-8"))
+        assert local == shared, "同步 Bark 内联验收向量与补丁仓中的版本"
+        return shared
+    return local
+
+
+class ProviderFailureProjectionTests(unittest.TestCase):
+    @staticmethod
+    def projection_schema(conn, *, payload_only):
+        if payload_only:
+            conn.executescript('''
+                DROP TABLE orchestration_v2_projection_turn_items;
+                CREATE TABLE orchestration_v2_projection_turn_items (payload_json TEXT NOT NULL);
+                CREATE TABLE orchestration_v2_projection_runs (payload_json TEXT NOT NULL);
+            ''')
+        else:
+            conn.executescript('''
+                ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN node_id TEXT;
+                ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN provider_thread_id TEXT;
+                ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN provider_turn_id TEXT;
+                ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN parent_item_id TEXT;
+                CREATE TABLE orchestration_v2_projection_runs (
+                    run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, provider TEXT,
+                    provider_thread_id TEXT, status TEXT, completed_at TEXT, payload_json TEXT
+                );
+            ''')
+
+    @staticmethod
+    def insert_run(conn, data, *, payload_only):
+        if payload_only:
+            conn.execute('INSERT INTO orchestration_v2_projection_runs VALUES (?)', (json.dumps(data),))
+        else:
+            cols = ('id', 'threadId', 'ordinal', 'provider', 'providerThreadId', 'status', 'completedAt')
+            conn.execute('INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                         (*(data.get(key) for key in cols), json.dumps({k: v for k, v in data.items() if k not in cols})))
+        conn.commit()
+
+    @staticmethod
+    def insert_item(conn, data, *, payload_only):
+        if payload_only:
+            conn.execute('INSERT INTO orchestration_v2_projection_turn_items VALUES (?)', (json.dumps(data),))
+        else:
+            cols = ('id', 'threadId', 'runId', 'ordinal', 'type', 'status', 'updatedAt')
+            linkage = ('nodeId', 'providerThreadId', 'providerTurnId', 'parentItemId')
+            conn.execute('INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                         (*(data.get(key) for key in cols), json.dumps({k: v for k, v in data.items() if k not in cols + linkage}),
+                          *(data.get(key) for key in linkage)))
+        conn.commit()
+
+    def case_data(self, vector, defaults):
+        case = defaults | vector
+        base = {key: case[key] for key in ('threadId', 'runId')}
+        run = base | {key: case[key] for key in ('rootNodeId', 'providerInstanceId', 'provider', 'completedAt')} | {
+            'id': case['runId'], 'ordinal': 187, 'status': 'failed', 'modelSelection': {'model': case['model']},
+        }
+        assistant = base | defaults['assistant'] | vector.get('assistant', {}) | {
+            'id': 'assistant', 'type': 'assistant_message', 'text': case['assistantText'],
+            'updatedAt': '2026-12-05T03:42:20.340Z',
+        }
+        error = base | defaults['error'] | vector.get('error', {}) | {
+            'id': 'root-error', 'type': 'error', 'updatedAt': '2026-12-05T03:42:20.376Z',
+            'failure': {'message': case['errorMessage']} | case['failure'],
+        }
+        return run, assistant, error
+
+    def assert_diagnosis(self, conn, run, expected):
+        with closing(pusher.open_sqlite_ro(Path(conn.execute('PRAGMA database_list').fetchone()[2]))) as readonly:
+            result = pusher.fetch_failure_diagnosis(readonly, run['threadId'], run['id'], run)
+        self.assertIsNotNone(result)
+        reset = result['resetAt']
+        result['resetAtMs'] = round(reset.timestamp() * 1000) if reset is not None else None
+        self.assertEqual({key: result[key] for key in expected}, expected)
+        return result
+
+    def test_shared_vectors_with_columns_and_payload_only(self):
+        vectors = failure_vectors()
+        for payload_only in (False, True):
+            for vector in vectors['cases']:
+                with self.subTest(case=vector['id'], payload_only=payload_only), TemporaryDirectory() as tmp:
+                    conn = init_db(Path(tmp) / 'fixture.sqlite')
+                    try:
+                        self.projection_schema(conn, payload_only=payload_only)
+                        run, assistant, error = self.case_data(vector, vectors['defaults'])
+                        self.insert_run(conn, run, payload_only=payload_only)
+                        self.insert_item(conn, error, payload_only=payload_only)
+                        if expected := vector.get('expectedBeforeAssistant'):
+                            self.assert_diagnosis(conn, run, expected)
+                        if assistant['text'] is not None:
+                            self.insert_item(conn, assistant, payload_only=payload_only)
+                        if middle := vector.get('interveningError'):
+                            self.insert_item(conn, error | middle | {'id': 'intervening', 'updatedAt': '2026-12-05T03:42:20.355Z'},
+                                             payload_only=payload_only)
+                        result = self.assert_diagnosis(conn, run, vector['expected'])
+                        if unaffected := vector.get('unaffectedModel'):
+                            self.assertEqual(result['scope'], 'model')
+                            self.assertEqual(result['model'], vector['model'])
+                            self.assertNotEqual(result['model'], unaffected)
+                    finally:
+                        conn.close()
+
+    def test_duration_parser_boundaries(self):
+        for vector in failure_vectors()['durations']:
+            with self.subTest(raw=vector['raw']):
+                self.assertEqual(pusher.parse_go_duration_ms(vector['raw']), vector['expectedMs'])
+        for invalid in (None, 5, '1s ', '0' * 128 + 's', '1e5s', '-0s', '∞s'):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(pusher.parse_go_duration_ms(invalid))
+
+    def test_root_update_order_node_filter_and_latest_executed(self):
+        vectors = failure_vectors()
+        with TemporaryDirectory() as tmp:
+            conn = init_db(Path(tmp) / 'fixture.sqlite')
+            self.addCleanup(conn.close)
+            self.projection_schema(conn, payload_only=False)
+            run, assistant, error = self.case_data(vectors['cases'][0], vectors['defaults'])
+            self.insert_run(conn, run, payload_only=False)
+            self.insert_item(conn, assistant, payload_only=False)
+            self.insert_item(conn, error, payload_only=False)
+            # Newer subagent error must not override the failed run's root error.
+            nested = error | {'id': 'nested', 'nodeId': 'other-node', 'ordinal': 999,
+                              'updatedAt': '2026-12-05T03:42:22Z', 'failure': {'class': 'auth_expired'}}
+            self.insert_item(conn, nested, payload_only=False)
+            # Older updates with large ordinals and higher-ordinal held queue do not win.
+            self.insert_item(conn, nested | {'id': 'old-root', 'nodeId': run['rootNodeId'], 'updatedAt': '2026-12-05T03:42:20Z'},
+                             payload_only=False)
+            self.insert_run(conn, run | {'id': 'held', 'ordinal': 191, 'status': 'queued', 'completedAt': None}, payload_only=False)
+            self.insert_run(conn, run | {'id': 'cancelled', 'ordinal': 192, 'status': 'cancelled', 'completedAt': None}, payload_only=False)
+            self.assert_diagnosis(conn, run, {'kind': 'individual_quota'})
+            self.insert_run(conn, run | {'id': 'out-of-order-finished', 'ordinal': 186, 'status': 'completed',
+                                         'completedAt': '2026-12-05T03:42:23Z'}, payload_only=False)
+            self.assertIsNone(pusher.fetch_failure_diagnosis(conn, run['threadId'], run['id'], run))
+
+
+class ProviderFailurePushTests(BarkPusherTestCase):
+    """Exercise polling, presentation, and compatibility without a real Bark service."""
+
+    def setup_run(self, assistant=True):
+        helpers = ProviderFailureProjectionTests()
+        vectors = failure_vectors()
+        run, notice, error = helpers.case_data(vectors['cases'][0], vectors['defaults'])
+        self.help = helpers
+        helpers.projection_schema(self.conn, payload_only=False)
+        add_thread(self.conn, run['threadId'], '本地验收')
+        helpers.insert_run(self.conn, run, payload_only=False)
+        if assistant:
+            helpers.insert_item(self.conn, notice, payload_only=False)
+        helpers.insert_item(self.conn, error, payload_only=False)
+        return run, notice, error
+
+    def test_bark_styles_sanitization_time_and_instance_display_name(self):
+        run, _notice, error = self.setup_run()
+        instance = run['providerInstanceId']
+        settings = self.t3_home / 'userdata/settings.json'
+        settings.write_text(json.dumps({'providerInstances': {
+            instance: {'displayName': '测试实例', 'config': {'apiKey': 'settings-not-for-push'}},
+            'bad-link': {'displayName': 'https://example.invalid/?secret=settings-not-for-push'},
+            'bad-type': {'displayName': {'password': 'settings-not-for-push'}},
+        }}), encoding='utf-8')
+        self.assertEqual(pusher.read_provider_display_names(self.t3_home), {instance: '测试实例'})
+        error['failure']['message'] = (
+            'Antigravity stopped this turn because of an error. '
+            'Authorization: Bearer auth-not-for-push, '
+            'https://fake-user:password-not-for-push@example.invalid/path?token=query-not-for-push '
+            '"apiKey": "api-not-for-push with spaces"\n'
+            'Cookie: session=cookie-not-for-push; other=cookie2-not-for-push\n'
+            'client_se\u202ecret=client-not-for-push and sk-standalone-not-for-push\x00\x1b'
+        )
+        error['id'] = 'root-with-redactions'
+        error['updatedAt'] = '2026-12-05T03:42:20.390Z'
+        # Replace the original error without inserting a second failure boundary.
+        self.conn.execute('DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?', ('root-error',))
+        self.help.insert_item(self.conn, error, payload_only=False)
+        now = datetime(2026, 12, 8, 6, 16, 5, 376000, tzinfo=timezone.utc)
+        event = (1, run['threadId'], 'run.updated', json.dumps(run), '{}')
+        for style, title, wait in (
+            ('official-zh', '测试实例 · 个人配额已用尽', '剩余：1分'),
+            ('official-en', '测试实例 · Individual quota reached', 'Remaining: 1m'),
+            ('official-redacted', '个人配额已用尽', '剩余：1分'),
+        ):
+            with self.subTest(style=style):
+                _, result = pusher.build_notification_for_event(
+                    self.conn, self._cfg(style=style), ENV_ID, event, pusher.DedupeCache(), now_utc=now,
+                    provider_display_names=pusher.read_provider_display_names(self.t3_home),
+                )
+                self.assertEqual(result['title'], title)
+                self.assertEqual(result['subtitle'], 'AutoFilm · 本地验收')
+                self.assertIn(wait, result['body'])
+                self.assertIn('2026-12-08 06:17:05.376 UTC', result['body'])
+                self.assertNotIn('耗时', result['body'])
+                serialized = json.dumps(result, ensure_ascii=False)
+                self.assertNotIn('not-for-push', serialized)
+                self.assertNotIn('fake-user', serialized)
+                self.assertNotIn('\u202e', serialized)
+                if style == 'official-redacted':
+                    self.assertNotIn('markdown', result)
+                    for forbidden in ('测试实例', instance, 'gemini-fixture', 'Antigravity stopped', 'Individual quota reached'):
+                        self.assertNotIn(forbidden, serialized)
+                else:
+                    self.assertIn('Individual quota reached', result['markdown'])
+                    self.assertIn('Antigravity stopped', result['markdown'])
+                    self.assertLessEqual(len(result['markdown'].encode()), pusher.MAX_MARKDOWN_BYTES)
+                    self.assertLessEqual(len(result['body']), pusher.MAX_BODY_CHARS)
+        settings.write_text('{not-json', encoding='utf-8')
+        self.assertEqual(pusher.read_provider_display_names(self.t3_home), {})
+        _, fallback = pusher.build_notification_for_event(self.conn, self._cfg(), ENV_ID, event, pusher.DedupeCache(), now_utc=now)
+        self.assertTrue(fallback['title'].startswith(f'{instance} · '))
+
+    def test_late_projection_does_not_block_approval_or_send_twice(self):
+        run, notice, _error = self.setup_run(assistant=False)
+        now = datetime(2026, 12, 5, 3, 42, 21, tzinfo=timezone.utc)
+        sent = []
+        def poll(at):
+            return pusher.process_pending_events(self.t3_home, self._cfg(), now_utc=at, sender=lambda _, push: sent.append(push))
+        self.assertEqual(poll(now), 0)
+        add_event(self.conn, 'failed', run['threadId'], 'run.updated', run)
+        add_event(self.conn, 'failed-duplicate', run['threadId'], 'run.updated', run)
+        add_event(self.conn, 'approval', run['threadId'], 'runtime-request.updated',
+                  {'id': 'fixture-approval', 'kind': 'command_execution', 'status': 'pending'})
+        self.assertEqual(poll(now), 1)
+        self.assertEqual(sent[0]['title'], '需要批准')
+        state = json.loads(pusher.state_path(self.t3_home).read_text(encoding='utf-8'))
+        self.assertEqual(len(state['pending_failures']), 1)
+        self.assertEqual(poll(now + timedelta(milliseconds=500)), 0)
+        self.help.insert_item(self.conn, notice, payload_only=False)
+        self.assertEqual(poll(now + timedelta(seconds=1)), 1)
+        self.assertEqual(sent[1]['title'], 'fixture-agy · 个人配额已用尽')
+        add_event(self.conn, 'failed-duplicate-later', run['threadId'], 'run.updated', run)
+        self.assertEqual(poll(now + timedelta(seconds=5)), 0)
+        state = json.loads(pusher.state_path(self.t3_home).read_text(encoding='utf-8'))
+        self.assertNotIn('pending_failures', state)
+        self.assertEqual(sum(key.endswith(':failed') for key in state['sent_dedupe']), 1)
+
+    def test_failed_event_grace_expiry_and_missing_tables(self):
+        run, _, _ = self.setup_run(assistant=False)
+        now = datetime(2026, 12, 5, 3, 42, 21, tzinfo=timezone.utc)
+        cfg = self._cfg(style='official-en')
+        sent = []
+        pusher.process_pending_events(self.t3_home, cfg, now_utc=now)
+        add_event(self.conn, 'failed', run['threadId'], 'run.updated', run)
+        self.assertEqual(pusher.process_pending_events(self.t3_home, cfg, now_utc=now, sender=None), 0)
+        self.assertEqual(pusher.process_pending_events(
+            self.t3_home, cfg, now_utc=now + timedelta(seconds=3), sender=lambda _, item: sent.append(item),
+        ), 1)
+        self.assertEqual(sent[0]['title'], 'Thread failed')
+        self.conn.executescript('DROP TABLE orchestration_v2_projection_runs; DROP TABLE orchestration_v2_projection_turn_items;')
+        event = (2, run['threadId'], 'run.updated', json.dumps({'id': 'missing', 'status': 'failed'}), '{}')
+        _, generic = pusher.build_notification_for_event(self.conn, cfg, ENV_ID, event, pusher.DedupeCache(), now_utc=now)
+        self.assertEqual(generic['title'], 'Thread failed')
+        self.assertEqual(generic['body'], 'The agent run failed.')
+
+    def test_legacy_usage_limit_with_empty_runs_table(self):
+        add_thread(self.conn, 'legacy-thread')
+        self.conn.execute('CREATE TABLE orchestration_v2_projection_runs (payload_json TEXT)')
+        add_turn_item(self.conn, 'legacy-item', 'legacy-thread', 'legacy-run', 1, 'error',
+                      {'title': 'Limit', 'failure': {'kind': 'usage_limit', 'message': '5h usage limit reached'}})
+        event = (1, 'legacy-thread', 'run.updated', json.dumps({'id': 'legacy-run', 'status': 'failed'}), '{}')
+        _, result = pusher.build_notification_for_event(self.conn, self._cfg(), ENV_ID, event, pusher.DedupeCache())
+        self.assertEqual(result['title'], '已达到用量上限')
+        self.assertEqual(result['body'], '5h usage limit reached')
+
+    def test_recovery_text_distinguishes_unknown_overdue_and_unconfirmed_time(self):
+        run, notice, error = self.setup_run()
+        now = datetime(2026, 12, 5, 3, 42, 21, tzinfo=timezone.utc)
+        event = (1, run['threadId'], 'run.updated', json.dumps(run), '{}')
+
+        def render(style, at=now):
+            _, result = pusher.build_notification_for_event(
+                self.conn, self._cfg(style=style), ENV_ID, event, pusher.DedupeCache(), now_utc=at,
+            )
+            return result
+
+        self.assertIn('Device clock may be inaccurate', render('official-en', now - timedelta(minutes=2))['body'])
+        self.assertNotIn('Remaining:', render('official-en', now - timedelta(minutes=2))['body'])
+        self.conn.execute('UPDATE orchestration_v2_projection_runs SET completed_at=NULL')
+        self.conn.commit()
+        uncertain = render('official-en')['body']
+        self.assertIn('Reported wait: 74h 34m 45s; recovery time unconfirmed', uncertain)
+        self.assertNotIn('UTC', uncertain)
+
+        self.conn.execute('UPDATE orchestration_v2_projection_runs SET completed_at=?', (run['completedAt'],))
+        self.conn.execute('DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?', (notice['id'],))
+        self.help.insert_item(self.conn, notice | {'text': '⚠️ Individual quota reached. Resets in 0s。'}, payload_only=False)
+        self.assertIn('预计恢复时间已到', render('official-redacted')['body'])
+
+        self.conn.execute('DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?', (error['id'],))
+        self.help.insert_item(self.conn, error | {'failure': {'class': 'rate_limited', 'message': 'HTTP 429'}}, payload_only=False)
+        self.assertIn('Recovery time unknown', render('official-en')['body'])
+        self.assertEqual(render('official-redacted')['body'], '智能体运行失败。')
+
+        self.conn.execute('DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?', (error['id'],))
+        self.help.insert_item(self.conn, error | {'failure': {'class': 'auth_expired', 'message': 'Session expired',
+                                                            'resetAt': '2026-12-05T04:00:00Z'}}, payload_only=False)
+        self.assertEqual(render('official-en')['title'], 'fixture-agy · Sign-in expired')
+        self.assertNotIn('UTC', render('official-en')['body'])

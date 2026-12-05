@@ -6,8 +6,10 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 import fcntl
+from fractions import Fraction
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -16,6 +18,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +31,7 @@ DEFAULT_EVENTS = ["completed", "failed", "waiting"]
 VALID_STYLES = ("official-zh", "official-en", "official-redacted")
 DEFAULT_STYLE = "official-zh"
 DEFAULT_CONFIRM_DELAY_SECONDS = 5.0
+FAILURE_PROJECTION_GRACE_SECONDS = 2.0
 ACTIVE_RUN_STATUSES = ("preparing", "starting", "running", "waiting")
 ACTIVE_WORK_ITEM_STATUSES = ("pending", "running", "waiting")
 SETTLED_ITEM_STATUSES = ("completed", "interrupted", "failed", "cancelled")
@@ -580,7 +584,7 @@ def normalize_pending_completions(raw: object) -> dict[str, dict]:
 
 def load_state(
     t3_home: Path, conn: sqlite3.Connection | None = None
-) -> tuple[int, DedupeCache, dict[str, dict], bool]:
+) -> tuple[int, DedupeCache, dict[str, dict], dict[str, dict], bool]:
     s_path = state_path(t3_home)
     if s_path.is_file():
         raw = load_json_dict(s_path)
@@ -591,7 +595,14 @@ def load_state(
             last_seq = 0
         dedupe = DedupeCache(raw.get("sent_dedupe") if isinstance(raw.get("sent_dedupe"), list) else [])
         pending = normalize_pending_completions(raw.get("pending_completions"))
-        return last_seq, dedupe, pending, False
+        failure_map = raw.get("pending_failures")
+        failures = {
+            key: entry for key, entry in failure_map.items()
+            if isinstance(key, str) and isinstance(entry, dict)
+            and type(entry.get("sequence")) is int and 0 < entry["sequence"] <= last_seq
+            and _strict_instant(entry.get("confirm_after")) is not None
+        } if isinstance(failure_map, dict) else {}
+        return last_seq, dedupe, pending, failures, False
 
     max_seq = 0
     if conn is not None:
@@ -601,7 +612,7 @@ def load_state(
     dedupe = DedupeCache()
     pending: dict[str, dict] = {}
     save_state(t3_home, max_seq, dedupe, pending)
-    return max_seq, dedupe, pending, True
+    return max_seq, dedupe, pending, {}, True
 
 
 def save_state(
@@ -609,6 +620,7 @@ def save_state(
     last_sequence: int,
     dedupe: DedupeCache,
     pending_completions: dict[str, dict] | None = None,
+    pending_failures: dict[str, dict] | None = None,
 ) -> None:
     payload: dict[str, object] = {
         "last_sequence": int(last_sequence),
@@ -616,6 +628,8 @@ def save_state(
     }
     if pending_completions:
         payload["pending_completions"] = pending_completions
+    if pending_failures:
+        payload["pending_failures"] = pending_failures
     write_private(state_path(t3_home), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
@@ -1130,6 +1144,386 @@ def extract_error_info(
     return None, is_usage_limit
 
 
+# These diagnostics must never use the cross-run fallbacks of the old summaries.
+_RUNS_TABLE = "orchestration_v2_projection_runs"
+_ITEMS_TABLE = "orchestration_v2_projection_turn_items"
+_RUN_FIELDS = {
+    "run_id": "id", "thread_id": "threadId", "ordinal": "ordinal",
+    "provider": "provider", "provider_thread_id": "providerThreadId",
+    "status": "status", "completed_at": "completedAt", "root_node_id": "rootNodeId",
+}
+_ITEM_FIELDS = {
+    "turn_item_id": "id", "thread_id": "threadId", "run_id": "runId",
+    "ordinal": "ordinal", "type": "type", "status": "status", "updated_at": "updatedAt",
+    "node_id": "nodeId", "parent_item_id": "parentItemId",
+    "provider_thread_id": "providerThreadId", "provider_turn_id": "providerTurnId",
+}
+_GO_PART = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ms|us|µs|μs|ns|h|m|s)")
+_GO_UNIT_NS = {
+    "h": 3_600_000_000_000, "m": 60_000_000_000, "s": 1_000_000_000,
+    "ms": 1_000_000, "us": 1000, "µs": 1000, "μs": 1000, "ns": 1,
+}
+_MAX_DURATION_MS = 365 * 24 * 3_600_000
+_INDIVIDUAL_NOTICE = re.compile(
+    r"Individual quota reached\.[ \t\r\n]+"
+    r"(?:Please upgrade your subscription to increase your limits\.[ \t\r\n]+)?"
+    r"Resets in[ \t]+(\S+)", re.IGNORECASE | re.ASCII,
+)
+_OTHER_FAILURE_NOTICE = re.compile(
+    r"(Third[- ]party (?:model )?quota (?:reached|exhausted)|HTTP 429(?: Too Many Requests)?|"
+    r"429 Too Many Requests|RESOURCE_EXHAUSTED|Login (?:has )?expired|VALIDATION_REQUIRED)"
+    r"(?:\.\s+Resets in (\S+))?", re.IGNORECASE,
+)
+_ISO_INSTANT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])")
+_HTTP_429 = re.compile(
+    r"\b(?:HTTP(?:/[0-9.]+)?(?:\s+(?:status|error|code))?|status(?:\s+code)?|error(?:\s+code)?)"
+    r"[\s:=]+429\b|^429\s+Too Many Requests\b", re.IGNORECASE,
+)
+_THIRD_PARTY = re.compile(
+    r"\b(?:third[- ]party (?:model |provider )?quota (?:is )?(?:exhausted|depleted|reached)"
+    r"|quota (?:exhausted|depleted) for (?:a |the )?third[- ]party (?:model|provider))\b",
+    re.IGNORECASE,
+)
+_LOGIN_EXPIRED = re.compile(r"\b(?:login|session|authentication|credentials?) (?:has |have |is )?expired\b", re.IGNORECASE)
+_RETRY_DELAY = re.compile(
+    r"\b(?:retryDelay[\s:=]+|retry (?:after|in)\s+|Resets in\s+)([^\s,;\])}]+)", re.IGNORECASE,
+)
+
+
+def parse_go_duration_ms(raw: object) -> int | None:
+    if not isinstance(raw, str) or not 0 < len(raw) <= 128:
+        return None
+    ns = Fraction(0)
+    pos = 0
+    while pos < len(raw):
+        match = _GO_PART.match(raw, pos)
+        if match is None:
+            return None
+        ns += Fraction(match[1]) * _GO_UNIT_NS[match[2]]
+        pos = match.end()
+    ms = math.ceil(ns / 1_000_000)
+    return ms if ms <= _MAX_DURATION_MS else None
+
+
+def _strict_instant(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not _ISO_INSTANT.fullmatch(raw):
+        return None
+    try:
+        dt = parse_iso_datetime(raw)
+        return dt.replace(microsecond=dt.microsecond // 1000 * 1000) if dt else None
+    except OverflowError:
+        return None
+
+
+def _projection_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute("SELECT * FROM pragma_table_info(?)", (table,))}
+
+
+def _projection_expr(columns: set[str], column: str, field: str) -> str:
+    # Identifiers and JSON paths only come from the static definitions above.
+    if "payload_json" not in columns:
+        return column if column in columns else "NULL"
+    payload = f"CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.{field}') END"
+    if column not in columns:
+        return payload
+    if column in ("node_id", "provider_thread_id", "provider_turn_id", "parent_item_id", "root_node_id"):
+        return f"COALESCE({column}, {payload})"
+    return column
+
+
+def _failure_projection_rows(conn, table, columns, fields, where, params, order="") -> list[dict]:
+    if not columns:
+        return []
+    expr = {col: _projection_expr(columns, col, field) for col, field in fields.items()}
+    items = [f"({sql}) AS {col}" for col, sql in expr.items()]
+    items.append("payload_json" if "payload_json" in columns else "NULL")
+    rows = conn.execute(f"SELECT {', '.join(items)} FROM {table} WHERE {where.format(**expr)} {order}", params)
+    return [safe_json_loads(row[-1]) | dict(zip(fields.values(), row[:-1])) for row in rows]
+
+
+def _run_is_stale(conn, columns, run: dict) -> bool:
+    # Held queues can execute out of ordinal order; unfinished executed runs sort last.
+    if type(run.get("ordinal")) is not int:
+        return False
+    status = _projection_expr(columns, "status", "status")
+    completed = _projection_expr(columns, "completed_at", "completedAt")
+    started = _projection_expr(columns, "started_at", "startedAt")
+    rows = _failure_projection_rows(
+        conn, _RUNS_TABLE, columns, _RUN_FIELDS,
+        "({thread_id}) = ? AND ({status}) != 'queued' "
+        f"AND NOT (({status}) = 'cancelled' AND ({started}) IS NULL)",
+        (run["threadId"],),
+        order=f"ORDER BY ({completed}) IS NULL DESC, julianday({completed}) DESC, ordinal DESC LIMIT 1",
+    )
+    return bool(rows and rows[0]["id"] != run["id"])
+
+
+def _failure_kind(failure: dict, message: str) -> str:
+    server_class = clean_opt_str(failure.get("class")).lower()
+    code = clean_opt_str(failure.get("code")).upper().replace("-", "_")
+    if code == "VALIDATION_REQUIRED":
+        return "validation_required"
+    if server_class == "auth_expired" or code in ("AUTH_EXPIRED", "LOGIN_EXPIRED", "UNAUTHENTICATED", "TOKEN_EXPIRED"):
+        return "auth_expired"
+    if code in ("THIRD_PARTY_QUOTA", "THIRD_PARTY_QUOTA_EXHAUSTED") or _THIRD_PARTY.search(message):
+        return "third_party_quota"
+    if server_class == "usage_limit" or clean_opt_str(failure.get("kind")).lower() == "usage_limit" or code in (
+        "USAGE_LIMIT", "QUOTA_EXHAUSTED", "USAGE_LIMIT_REACHED", "CHATGPT_USAGE_LIMIT", "CHATGPT_USAGE_LIMIT_REACHED",
+        "SUBSCRIPTION_SHARING_USAGE_LIMIT_EXCEEDED", "SUBSCRIPTION_SHARING_WORKPLACE_INDIVIDUAL_USAGE_LIMIT_EXCEEDED",
+    ):
+        return "usage_limit"
+    if server_class == "rate_limited" or code in ("RESOURCE_EXHAUSTED", "RATE_LIMITED", "TOO_MANY_REQUESTS", "429", "HTTP_429") or any(
+        failure.get(field) in (429, "429") for field in ("status", "statusCode", "httpStatus")
+    ) or _HTTP_429.search(message):
+        return "rate_limited"
+    return "auth_expired" if _LOGIN_EXPIRED.search(message) else "provider_error"
+
+
+def _parse_failure_notice(candidate: str) -> tuple[str, int | None] | None:
+    text = re.sub(r"^⚠\ufe0f?\s*", "", candidate.strip()).rstrip(".!?。！？…").rstrip()
+    individual = _INDIVIDUAL_NOTICE.fullmatch(text)
+    if individual is not None:
+        duration = parse_go_duration_ms(individual[1])
+        return ("individual_quota", duration) if duration is not None else None
+    match = _OTHER_FAILURE_NOTICE.fullmatch(text)
+    if match is None:
+        return None
+    reason, raw_duration = match.groups()
+    duration = parse_go_duration_ms(raw_duration)
+    if raw_duration is not None and duration is None:
+        return None
+    kind = _failure_kind({"code": reason}, reason)
+    return kind, duration if kind not in ("auth_expired", "validation_required") else None
+
+
+def _same_provider_context(a: dict, b: dict) -> bool:
+    return all(not a.get(key) or not b.get(key) or a[key] == b[key]
+               for key in ("providerTurnId", "providerThreadId"))
+
+
+def _failure_message(*values: object) -> str:
+    return next((value for value in values if isinstance(value, str) and value.strip()), "")
+
+
+def _failure_dict(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def fetch_failure_diagnosis(conn: sqlite3.Connection, thread_id: str, run_id: str, event: dict) -> dict | None:
+    """Diagnose the failed event run; None means it was superseded or is not failed."""
+    run_columns = _projection_columns(conn, _RUNS_TABLE)
+    item_columns = _projection_columns(conn, _ITEMS_TABLE)
+    runs = _failure_projection_rows(conn, _RUNS_TABLE, run_columns, _RUN_FIELDS,
+                                   "({thread_id}) = ? AND ({run_id}) = ?", (thread_id, run_id)) if run_id else []
+    run = runs[0] if runs else {}
+    if run and (run.get("status") not in (None, "failed", *ACTIVE_RUN_STATUSES) or _run_is_stale(conn, run_columns, run)):
+        return None
+    items = _failure_projection_rows(
+        conn, _ITEMS_TABLE, item_columns, _ITEM_FIELDS,
+        "({thread_id}) = ? AND ({run_id}) = ? AND ({type}) IN ('error', 'assistant_message')",
+        (thread_id, run_id), "ORDER BY ordinal ASC, turn_item_id ASC",
+    ) if run_id else []
+    root_id = run.get("rootNodeId") if run else event.get("rootNodeId")
+    legacy = not (root_id or "node_id" in item_columns or any(item["nodeId"] is not None for item in items))
+    roots = [item for item in items if item["type"] == "error" and item["nodeId"] == root_id and (
+        (root_id and item["status"] == "failed") or
+        (legacy and item["status"] in ("failed", "completed") and item["parentItemId"] is None)
+    )]
+    root = max(roots, default={}, key=lambda item: (
+        _strict_instant(item["updatedAt"]) or datetime.min.replace(tzinfo=timezone.utc),
+        item["ordinal"] if type(item["ordinal"]) is int else -1,
+        str(item["id"] or ""),
+    ))
+    run_failure = _failure_dict(run.get("failure") or event.get("failure") or event.get("error"))
+    failure = _failure_dict(root.get("failure")) if root else run_failure
+    message = _failure_message(failure.get("message"), root.get("message"), root.get("title"),
+                               event.get("error"), event.get("message"))
+    kind = _failure_kind(failure, message)
+    duration = None
+    notice = ""
+    generic_class = clean_opt_str(failure.get("class")).lower() in ("", "provider_error", "unknown")
+    if kind == "provider_error" and generic_class and root and root_id and type(root.get("ordinal")) is int:
+        boundary = max((item["ordinal"] for item in roots if type(item.get("ordinal")) is int
+                        and item["ordinal"] < root["ordinal"]), default=-1)
+        for item in reversed(items):
+            if not (item["type"] == "assistant_message" and item["status"] == "completed"
+                    and item["nodeId"] != root_id and item["parentItemId"] is None and type(item["ordinal"]) is int
+                    and boundary < item["ordinal"] < root["ordinal"] and _same_provider_context(item, root)):
+                continue
+            candidate = _failure_message(item.get("text"))
+            inferred = _parse_failure_notice(candidate)
+            if inferred is not None:
+                kind, duration = inferred
+                notice = candidate
+                break
+    if kind == "provider_error" and legacy and _text_mentions_usage_limit(message):
+        kind = "usage_limit"  # Legacy projection only; never mine an assistant answer.
+
+    completed = _strict_instant(run.get("completedAt") if run else event.get("completedAt"))
+    reset_at = None
+    reset_source = None
+    if kind in ("individual_quota", "usage_limit", "third_party_quota", "rate_limited"):
+        reset_at = _strict_instant(failure.get("resetAt"))
+        if reset_at is not None:
+            reset_source = "failure"
+        else:
+            if duration is None:
+                retry_ms = failure.get("retryDelayMs")
+                retry_seconds = failure.get("retryAfterSeconds")
+                if type(retry_ms) is int and 0 <= retry_ms <= _MAX_DURATION_MS:
+                    duration = retry_ms
+                elif type(retry_seconds) is int and 0 <= retry_seconds <= _MAX_DURATION_MS // 1000:
+                    duration = retry_seconds * 1000
+                elif (retry := _RETRY_DELAY.search(message)) is not None:
+                    duration = parse_go_duration_ms(retry[1].rstrip(".!?。！？"))
+            if completed is not None and duration is not None:
+                try:
+                    reset_at = completed + timedelta(milliseconds=duration)
+                    reset_source = "duration"
+                except OverflowError:
+                    pass
+    instance_id = run.get("providerInstanceId") or event.get("providerInstanceId")
+    model = _failure_dict(run.get("modelSelection") or event.get("modelSelection")).get("model")
+    if kind in ("third_party_quota", "rate_limited") and model:
+        scope = "model"
+    elif kind in ("individual_quota", "usage_limit") and instance_id:
+        scope = "instance"
+    else:
+        scope = "unknown"
+    return {"kind": kind, "scope": scope, "serverClass": failure.get("class"),
+            "durationMs": duration, "resetAt": reset_at, "resetSource": reset_source, "completedAt": completed,
+            "legacy": legacy, "notice": notice, "message": message,
+            "instanceId": instance_id, "model": model, "provider": run.get("provider") or event.get("provider"),
+            "may_arrive_late": ((not legacy or bool(run_columns)) and kind == "provider_error")
+            or run.get("status") in ACTIVE_RUN_STATUSES}
+
+
+_FAILURE_TITLES = {
+    "individual_quota": ("个人配额已用尽", "Individual quota reached"),
+    "usage_limit": ("已达到用量上限", "Usage limit reached"),
+    "third_party_quota": ("第三方模型配额已用尽", "Third-party model quota reached"),
+    "rate_limited": ("请求受限", "Rate limited"),
+    "auth_expired": ("登录已过期", "Sign-in expired"),
+    "validation_required": ("账号需要验证", "Account verification required"),
+}
+_SECRET_VALUE = re.compile(
+    r'''(?ix)(?<![\w-])(?:[\w-]*(?:api[-_ ]?key|token|secret|password|credential)|authorization|proxy-authorization|set-cookie|cookie)["']?\s*[:=]\s*'''
+    r'''(?:(?:Bearer|Basic)\s+)?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|[^\s,;<>{}\[\]()"'`]+)'''
+)
+_SENSITIVE_HEADER = re.compile(r"(?im)(?<![\w-])(?:set-cookie|cookie)\s*:[^\n]*")
+_KNOWN_SECRET = re.compile(
+    r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+|"
+    r"\b(?:sk-[\w-]+|AIza[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w_]+|"
+    r"eyJ[\w-]+\.[\w-]+\.[\w-]+|ya29\.[\w-]+)\b"
+)
+_DIAG_URL = re.compile(r"(?i)\b(?:[a-z][a-z0-9+.-]*://|www\.)[^\s<>\[\]()\"'`，。]+")
+_QUERY_FRAGMENT = re.compile(r"[?#][A-Za-z0-9_.%~-]+=[^\s<>\[\]()\"'`，。]+")
+
+
+def _without_controls(text: str) -> str:
+    # Strip hidden characters before matching so they cannot split credentials.
+    return "".join(ch for ch in text if unicodedata.category(ch) not in ("Cc", "Cf", "Cs") or ch in "\n\t")
+
+
+def _sanitize_failure_text(raw: str) -> str:
+    text = _without_controls(raw.replace("\r\n", "\n").replace("\r", "\n"))
+    text = _SENSITIVE_HEADER.sub("[REDACTED]", text)
+    text = _DIAG_URL.sub("[URL]", text)
+    text = _QUERY_FRAGMENT.sub("[REDACTED]", text)
+    text = _SECRET_VALUE.sub("[REDACTED]", text)
+    text = _KNOWN_SECRET.sub("[REDACTED]", text)
+    return strip_markdown_to_plain(text)
+
+
+def _safe_instance_field(raw: object, *, label: bool = False) -> str:
+    if not isinstance(raw, str) or len(raw) > 128:
+        return ""
+    name = raw.strip()
+    if not name or _KNOWN_SECRET.search(name) or _SECRET_VALUE.search(name):
+        return ""
+    if label:
+        allowed = all(ch.isalnum() or ch in " _-.·()（）" for ch in name)
+    else:
+        allowed = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", name) is not None
+    return truncate_text(name, 60) if allowed else ""
+
+
+def read_provider_display_names(t3_home: Path) -> dict[str, str]:
+    try:
+        instances = load_json_dict(t3_home / "userdata" / "settings.json").get("providerInstances")
+    except (OSError, RecursionError):
+        return {}
+    if not isinstance(instances, dict):
+        return {}
+    # Do not traverse configuration or retain any other part of the settings payload.
+    return {key: name for key, instance in instances.items() if isinstance(instance, dict)
+            and (name := _safe_instance_field(instance.get("displayName"), label=True))}
+
+
+def _render_wait(seconds: int, english: bool) -> str:
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if english:
+        return " ".join(f"{n}{u}" for n, u in ((hours, "h"), (minutes, "m"), (seconds, "s")) if n) or "0s"
+    return "".join(f"{n}{u}" for n, u in ((hours, "小时"), (minutes, "分"), (seconds, "秒")) if n) or "0秒"
+
+
+def render_failure_diagnosis(diagnosis: dict, style: str, names: dict, now: datetime) -> tuple[str, str, str | None]:
+    copy = STYLE_COPY[style]
+    english = style == "official-en"
+    redacted = style == "official-redacted"
+    kind = diagnosis["kind"]
+    title = _FAILURE_TITLES[kind][english] if kind in _FAILURE_TITLES else copy["failed_title"]
+    if not redacted and kind in _FAILURE_TITLES:
+        instance_id = diagnosis["instanceId"]
+        identity = (_safe_instance_field(names.get(instance_id), label=True) if isinstance(instance_id, str) else "") or (
+            _safe_instance_field(instance_id) or _safe_instance_field(diagnosis["provider"])
+        )
+        if not identity and not (diagnosis["legacy"] and kind == "usage_limit"
+                                 and diagnosis["resetAt"] is None and diagnosis["durationMs"] is None):
+            identity = "Unknown instance" if english else "未知实例"
+        if identity:
+            title = f"{identity} · {title}"
+
+    timing = []
+    if (reset := diagnosis["resetAt"]) is not None:
+        stamp = reset.isoformat(sep=" ", timespec="milliseconds").removesuffix("+00:00") + " UTC"
+        remaining = max(0, math.ceil((reset - now).total_seconds()))
+        wait = _render_wait(remaining, english)
+        completed = diagnosis["completedAt"]
+        clock_skew = completed is not None and (completed - now).total_seconds() > 60
+        if english:
+            timing = [f"Estimated recovery: {stamp}", f"Remaining: {wait}" if remaining else "Estimated recovery time reached"]
+        else:
+            timing = [f"预计恢复：{stamp}", f"剩余：{wait}" if remaining else "预计恢复时间已到"]
+        if clock_skew:
+            timing.pop()
+            if not redacted:
+                timing.append("Device clock may be inaccurate" if english else "本机时钟可能存在偏差")
+    elif (reported := diagnosis["durationMs"]) is not None:
+        wait = _render_wait(math.ceil(reported / 1000), english)
+        timing = [f"Reported wait: {wait}; recovery time unconfirmed" if english else f"报告等待：{wait}，恢复时刻待确认"]
+    elif not redacted and kind == "rate_limited":
+        timing = ["Recovery time unknown" if english else "恢复时间未知"]
+
+    fallback = copy["failed_body_fallback"]
+    if redacted:
+        return title, (" · ".join(timing) or fallback), None
+    snippets = list(dict.fromkeys(filter(None, (
+        _truncate_multiline_budget(_sanitize_failure_text(diagnosis[key]), 220, 630)
+        for key in ("notice", "message")
+    ))))
+    plain = " · ".join(timing + snippets)
+    body = _truncate_multiline_budget(clean_opt_str(plain), MAX_BODY_CHARS, MAX_BODY_CHARS * 3) or fallback
+    if not timing and not snippets:
+        return title, body, None
+    heading = "Provider diagnostics" if english else "提供方诊断"
+    quote = ["> " + re.sub(r"([\\`*_{}\[\]()<>#!~|])", r"\\\1", line)
+             for snippet in snippets for line in snippet.splitlines() if line.strip()]
+    md = "\n\n".join(filter(None, ("\n".join(timing), f"**{heading}**\n\n" + "\n".join(quote) if quote else "")))
+    return title, body, normalize_push_markdown(md) or None
+
+
 def extract_user_input_raw_text(conn: sqlite3.Connection, thread_id: str, run_id: str | None) -> str | None:
     row = None
     if run_id:
@@ -1401,7 +1795,10 @@ def build_notification_for_event(
     event_row: tuple[int, str, str, str, str],
     dedupe: DedupeCache,
     now_utc: datetime | None = None,
-) -> tuple[str, dict] | None:
+    *,
+    provider_display_names: dict[str, str] | None = None,
+    defer_failure: bool = False,
+) -> tuple[str, dict | None] | None:
     _, stream_id, event_type, payload_json, metadata_json = event_row
     payload = safe_json_loads(payload_json)
     metadata = safe_json_loads(metadata_json)
@@ -1451,9 +1848,12 @@ def build_notification_for_event(
             return None
 
         project_title = fetch_project_title(conn, thread_row.get("project_id"))
-        raw_error, is_usage_limit = extract_error_raw_info(conn, thread_id, run_id, payload)
-        title = copy["usage_limit_title"] if is_usage_limit else copy["failed_title"]
-        body, markdown = _format_detail_pair(raw_error, copy["failed_body_fallback"], is_redacted)
+        diagnosis = fetch_failure_diagnosis(conn, thread_id, run_id, payload)
+        if diagnosis is None:
+            return None
+        if defer_failure and diagnosis["may_arrive_late"]:
+            return dedupe_key, None
+        title, body, markdown = render_failure_diagnosis(diagnosis, style, provider_display_names or {}, now)
 
         subtitle = build_subtitle(project_title, thread_row["title"], style)
         return dedupe_key, build_bark_payload(
@@ -1635,14 +2035,14 @@ def process_pending_events(
 
     conn = open_sqlite_ro(sqlite_file)
     try:
-        last_seq, dedupe, pending_completions, initialized = load_state(t3_home, conn)
+        last_seq, dedupe, pending_completions, pending_failures, initialized = load_state(t3_home, conn)
         if initialized:
             return 0
 
         if not cfg["enabled"] or not cfg["device_keys"]:
             row = conn.execute("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events").fetchone()
             latest_seq = int(row[0]) if row and row[0] is not None else last_seq
-            if latest_seq > last_seq or pending_completions:
+            if latest_seq > last_seq or pending_completions or pending_failures:
                 save_state(t3_home, max(last_seq, latest_seq), dedupe, {})
             return 0
 
@@ -1651,6 +2051,28 @@ def process_pending_events(
         confirm_delay = max(0.0, float(cfg.get("completion_confirm_seconds", DEFAULT_CONFIRM_DELAY_SECONDS)))
         sent_count = 0
         state_dirty = False
+        provider_names = None
+
+        def failure_notification(row, *, defer):
+            nonlocal provider_names
+            if provider_names is None:
+                provider_names = ({} if resolve_style(cfg.get("style")) == "official-redacted"
+                                  else read_provider_display_names(t3_home))
+            return build_notification_for_event(
+                conn, cfg, environment_id, row, dedupe,
+                now_utc=now_utc or datetime.now(timezone.utc),
+                provider_display_names=provider_names, defer_failure=defer,
+            )
+
+        def send_failure(key, push_payload, seq):
+            nonlocal sent_count
+            try:
+                sender(cfg["server_url"], push_payload)
+                sent_count += 1
+            except Exception as exc:
+                print(f"[t3-bark-pusher] failed-run push error at seq={seq} ({type(exc).__name__})",
+                      file=sys.stderr, flush=True)
+            dedupe.add(key)
 
         while True:
             rows = conn.execute(
@@ -1717,6 +2139,18 @@ def process_pending_events(
                                     flush=True,
                                 )
                             dedupe.add(dedupe_key)
+                elif event_type == "run.updated" and payload.get("status") == "failed":
+                    notification = failure_notification(row, defer=True)
+                    if notification is not None:
+                        key, push_payload = notification
+                        if push_payload is None:
+                            pending_failures.setdefault(key, {
+                                "sequence": seq,
+                                "confirm_after": (now + timedelta(seconds=FAILURE_PROJECTION_GRACE_SECONDS)).isoformat(),
+                            })
+                        else:
+                            pending_failures.pop(key, None)
+                            send_failure(key, push_payload, seq)
                 else:
                     notification = build_notification_for_event(
                         conn, cfg, environment_id, row, dedupe, now_utc=now
@@ -1737,10 +2171,28 @@ def process_pending_events(
                 last_seq = seq
                 state_dirty = True
 
-            save_state(t3_home, last_seq, dedupe, pending_completions)
+            save_state(t3_home, last_seq, dedupe, pending_completions, pending_failures)
             state_dirty = False
             if len(rows) < 200:
                 break
+
+        # A separate short deadline allows projections written after the event to
+        # catch up without holding other notifications or persisting diagnostic text.
+        for key, entry in list(pending_failures.items()):
+            deadline = _strict_instant(entry["confirm_after"])
+            assert deadline is not None
+            row = conn.execute(
+                "SELECT sequence, stream_id, event_type, payload_json, metadata_json "
+                "FROM orchestration_events WHERE sequence = ? AND event_type = 'run.updated'",
+                (entry["sequence"],),
+            ).fetchone()
+            notification = failure_notification(row, defer=deadline > now) if row else None
+            if notification is not None and notification[1] is None:
+                continue
+            del pending_failures[key]
+            state_dirty = True
+            if notification is not None:
+                send_failure(*notification, entry["sequence"])
 
         # Gate 5: Re-evaluate matured completion debounce entries
         due_thread_ids: list[str] = []
@@ -1776,7 +2228,7 @@ def process_pending_events(
                 dedupe.add(dedupe_key)
 
         if state_dirty:
-            save_state(t3_home, last_seq, dedupe, pending_completions)
+            save_state(t3_home, last_seq, dedupe, pending_completions, pending_failures)
 
         return sent_count
     finally:
@@ -1856,7 +2308,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
             cur_fp = db_fingerprint(t3_home)
             now_mono = time.monotonic()
-            has_pending = bool(load_json_dict(state_path(t3_home)).get("pending_completions"))
+            pending_state = load_json_dict(state_path(t3_home))
+            has_pending = bool(pending_state.get("pending_completions") or pending_state.get("pending_failures"))
             if cur_fp != last_fp or has_pending or (now_mono - last_scan) >= FALLBACK_SCAN_SECONDS:
                 last_fp = cur_fp
                 last_scan = now_mono
